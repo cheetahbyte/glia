@@ -29,6 +29,7 @@ commands:
   status [id]          Show what the task is doing and what it changed.
   watch [id]           Follow a task that works on a prompt until it finishes.
   attach [id]          Open axon in the sandbox; detaching leaves it running.
+  rpc [id]             Run axon rpc in the sandbox over stdio (for axon attach).
   preview [id] [port]  Forward sandbox ports to this machine.
   fetch [id]           Bring the work back as branch glia/<id>, and the axon
                        session with it. Checks out nothing.
@@ -50,6 +51,8 @@ type config struct {
 	Project     string            `json:"project"`
 	Environment string            `json:"environment"`
 	SomaService string            `json:"somaService"`
+	SomaURL     string            `json:"somaUrl,omitempty"`
+	SomaToken   string            `json:"somaToken,omitempty"`
 	AxonRepo    string            `json:"axonRepo"`
 	Providers   map[string]string `json:"providers"`
 	Model       string            `json:"model"`
@@ -138,6 +141,7 @@ func main() {
 		"status":  status,
 		"watch":   watch,
 		"attach":  attach,
+		"rpc":     rpcCommand,
 		"preview": preview,
 		"fetch":   fetch,
 		"apply":   apply,
@@ -528,7 +532,7 @@ func launch(o launchOptions) error {
 	}
 	step("start axon")
 	ask := remoteAsk(t.Session, chosenModel)
-	work := "cd " + quote(t.Dir) + " && AXON_REMOTE=" + quote(t.ID) + " " + ask + ` "$(cat ` + remoteDir + `/prompt)" > ` + remoteDir + `/result.json 2> ` + remoteDir + `/log; status=$?; echo "$status" > ` + remoteDir + `/exit; if [ "$status" -eq 0 ]; then rm -f ` + remoteDir + `/model; fi`
+	work := "cd " + quote(t.Dir) + " && AXON_REMOTE=" + quote(t.ID) + " " + ask + ` "$(cat ` + remoteDir + `/prompt)" > ` + remoteDir + `/result.json 2> ` + remoteDir + `/log; status=$?; ` + dropboxUploadScript(t) + `; echo "$status" > ` + remoteDir + `/exit; if [ "$status" -eq 0 ]; then rm -f ` + remoteDir + `/model; fi`
 	if _, err := r.run(nil, r.args([]string{"exec", "--id", t.Sandbox, "--detach"}, "--", work)); err != nil {
 		return err
 	}
@@ -593,6 +597,8 @@ func list(args []string) error {
 		}
 		state := "running, work not fetched"
 		switch {
+		case t.Stopped && !t.Fetched.IsZero():
+			state = "stopped, collected " + t.Fetched.Format("2006-01-02 15:04")
 		case t.Stopped:
 			state = "stopped"
 		case !t.Fetched.IsZero():
@@ -716,6 +722,47 @@ func attach(args []string) error {
 	return attachTask(t, c, false)
 }
 
+// rpcCommand runs axon rpc inside the sandbox over raw stdio, for clients
+// such as `axon attach -- glia rpc [id]`.
+func rpcCommand(args []string) error {
+	t, c, err := taskAndConfig(args)
+	if err != nil {
+		return err
+	}
+	r := railway{c}
+	state, err := remoteState(t, r)
+	if err != nil {
+		return err
+	}
+	switch {
+	case state == "BUSY":
+		return fmt.Errorf("axon is still working on the prompt; see glia status %s", t.ID)
+	case state != "":
+		return fmt.Errorf("axon is already open in the sandbox (glia attach %s)", t.ID)
+	}
+	model, err := remoteModel(t, r)
+	if err != nil {
+		return err
+	}
+	sid := remoteDir + "/sid"
+	axon := remoteAxon + " rpc"
+	if model != "" {
+		axon += " --model " + quote(model)
+	}
+	script := strings.Join([]string{
+		"cd " + quote(t.remoteCwd()),
+		"[ -s " + sid + " ] || python3 -c 'import json;print(json.load(open(\"" + remoteDir + "/result.json\"))[\"session_id\"])' > " + sid + " 2>/dev/null || true",
+		"export AXON_REMOTE=" + quote(t.ID),
+		"if [ -s " + sid + " ]; then " + axon + ` --resume "$(cat ` + sid + `)"; elif [ -n "$(ls -A /root/.axon/sessions 2>/dev/null)" ]; then ` + axon + " --resume last; else " + axon + "; fi",
+		"status=$?",
+		dropboxUploadScript(t),
+		"exit $status",
+	}, "; ")
+	cmd := exec.Command("railway", r.args([]string{"exec", "--id", t.Sandbox}, "--", script)...)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	return cmd.Run()
+}
+
 // remoteState reports what axon does in the sandbox: "BUSY" while it works on
 // a prompt without a terminal, the durable session's name while its
 // interface is open, and "" otherwise.
@@ -755,6 +802,7 @@ func attachTask(t task, c config, home bool) error {
 			"export AXON_REMOTE=" + quote(t.ID) + " AXON_DETACH=" + detachPipe,
 			"rm -f " + detachPipe + "; mkfifo " + detachPipe,
 			"if [ -s " + sid + " ]; then " + axon + ` --resume "$(cat ` + sid + `)"; elif [ -n "$(ls -A /root/.axon/sessions 2>/dev/null)" ]; then ` + axon + " -c; else " + axon + "; fi && rm -f " + remoteDir + "/model",
+			dropboxUploadScript(t),
 			"rm -f " + remoteDir + "/session",
 		}, "; "))
 	}
@@ -816,8 +864,35 @@ func back(args []string) error {
 	if err != nil {
 		return err
 	}
+	if t.Stopped {
+		if t.Fetched.IsZero() {
+			if _, err := fetchFromDropbox(&t, c); err != nil {
+				return err
+			}
+		}
+		if err := applyWork(&t); err != nil {
+			return err
+		}
+		deleteFromDropbox(t, c)
+		return resumeLocalAxon(t)
+	}
 	state, err := remoteState(t, railway{c})
 	if err != nil {
+		if sandboxGone(err) {
+			if t.Fetched.IsZero() {
+				if _, derr := fetchFromDropbox(&t, c); derr != nil {
+					return err
+				}
+			} else {
+				t.Stopped = true
+				_ = saveTask(t)
+			}
+			if err := applyWork(&t); err != nil {
+				return err
+			}
+			deleteFromDropbox(t, c)
+			return resumeLocalAxon(t)
+		}
 		return err
 	}
 	switch {
@@ -827,6 +902,20 @@ func back(args []string) error {
 		return fmt.Errorf("axon is still open in the sandbox; use /local there, or end it with glia stop %s", t.ID)
 	}
 	return backTask(t, c)
+}
+
+func resumeLocalAxon(t task) error {
+	axon, err := exec.LookPath("axon")
+	if err != nil || t.Session == "" || !isTerminal(os.Stdin) || !isTerminal(os.Stdout) {
+		if t.Session != "" {
+			fmt.Printf("continue here with: axon --resume %s\n", t.Session)
+		}
+		return nil
+	}
+	if err := os.Chdir(t.Dir); err != nil {
+		return err
+	}
+	return syscall.Exec(axon, []string{axon, "--resume", t.Session}, os.Environ())
 }
 
 // backTask puts the sandbox's work into the working tree, destroys the
@@ -847,18 +936,9 @@ func backTask(t task, c config) error {
 	if err := saveTask(t); err != nil {
 		return err
 	}
+	deleteFromDropbox(t, c)
 	step("sandbox destroyed")
-	axon, err := exec.LookPath("axon")
-	if err != nil || t.Session == "" || !isTerminal(os.Stdin) || !isTerminal(os.Stdout) {
-		if t.Session != "" {
-			fmt.Printf("continue here with: axon --resume %s\n", t.Session)
-		}
-		return nil
-	}
-	if err := os.Chdir(t.Dir); err != nil {
-		return err
-	}
-	return syscall.Exec(axon, []string{axon, "--resume", t.Session}, os.Environ())
+	return resumeLocalAxon(t)
 }
 
 func preview(args []string) error {
@@ -919,7 +999,16 @@ func fetch(args []string) error {
 	if err != nil {
 		return err
 	}
+	if t.Stopped {
+		_, err = fetchFromDropbox(&t, c)
+		return err
+	}
 	_, err = fetchTask(&t, c)
+	if err != nil && sandboxGone(err) {
+		if _, derr := fetchFromDropbox(&t, c); derr == nil {
+			return nil
+		}
+	}
 	return err
 }
 
@@ -1014,8 +1103,24 @@ func apply(args []string) error {
 	if err != nil {
 		return err
 	}
-	if _, err := fetchTask(&t, c); err != nil {
-		return err
+	if t.Stopped {
+		if t.Fetched.IsZero() {
+			if _, err := fetchFromDropbox(&t, c); err != nil {
+				return err
+			}
+		}
+	} else if _, err := fetchTask(&t, c); err != nil {
+		if !sandboxGone(err) {
+			return err
+		}
+		if t.Fetched.IsZero() {
+			if _, derr := fetchFromDropbox(&t, c); derr != nil {
+				return err
+			}
+		} else {
+			t.Stopped = true
+			_ = saveTask(t)
+		}
 	}
 	return applyWork(&t)
 }
@@ -1071,6 +1176,7 @@ func stop(args []string) error {
 	if err := saveTask(t); err != nil {
 		return err
 	}
+	deleteFromDropbox(t, c)
 	fmt.Printf("sandbox of task %s destroyed\n", t.ID)
 	return nil
 }

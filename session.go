@@ -102,6 +102,16 @@ func fetchSessions(t task, r railway) (newest string, err error) {
 	if err != nil {
 		return "", fmt.Errorf("the session archive could not be downloaded: %w", err)
 	}
+	return importSessions(t, archive)
+}
+
+// importSessions extracts a session tar archive for t.Dir into local axon
+// sessions, preserving local history when it diverged.
+func importSessions(t task, archive []byte) (newest string, err error) {
+	if t.Dir == "" || len(archive) == 0 {
+		return "", nil
+	}
+	dir := sessionDirName(t.Dir)
 	var newestFile string
 	localDir := filepath.Join(axonHome(), "sessions", dir)
 	reader := tar.NewReader(bytes.NewReader(archive))
