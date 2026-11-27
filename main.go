@@ -25,7 +25,11 @@ commands:
         Copy the current repository into a new sandbox. With a prompt, axon
         works on it there without you; without one, axon opens for you.
         -c continues this directory's latest axon session in the sandbox.
-  list [--all]         Show running tasks; with --all, stopped ones too.
+  start --worktree <name> [--check] [prompt]
+        Start a named remote worktree from HEAD, without local uncommitted work.
+        --check prints branch, reserved path, and running task id as JSON.
+  list [--all] [--json] [--here]
+                       Show tasks; --here keeps this origin's remote worktrees.
   status [id]          Show what the task is doing and what it changed.
   watch [id]           Follow a task that works on a prompt until it finishes.
   attach [id]          Open axon in the sandbox; detaching leaves it running.
@@ -39,11 +43,13 @@ commands:
   remote [--session <id>] [prompt]
                        What axon's /remote runs: continue a session in a
                        sandbox, or return to the sandbox that already has it.
-  back [id]            Apply the work, destroy the sandbox, and open axon here
-                       on the session. What /local in the sandbox does.
+  back [id|name]       Apply the work, or create the named local worktree,
+                       destroy the sandbox, and open axon on the session.
   update               Install the latest commit of the default branch.
   version              Print the commit this glia was built from.
 
+fetch, back, rpc, status, stop, watch, and preview accept a worktree name
+in place of an id, resolved only in the current origin repository.
 Without an id, a command uses the newest running task of this directory.
 `
 
@@ -71,17 +77,19 @@ type repoConfig struct {
 }
 
 type task struct {
-	ID      string    `json:"id"`
-	Sandbox string    `json:"sandbox"`
-	Repo    string    `json:"repo"`
-	Dir     string    `json:"dir"`
-	Base    string    `json:"base"`
-	Session string    `json:"session,omitempty"`
-	Prompt  string    `json:"prompt,omitempty"`
-	Created time.Time `json:"created"`
-	Fetched time.Time `json:"fetched,omitzero"`
-	Applied string    `json:"applied,omitempty"`
-	Stopped bool      `json:"stopped,omitempty"`
+	Worktree string    `json:"worktree,omitempty"`
+	Origin   string    `json:"origin,omitempty"`
+	ID       string    `json:"id"`
+	Sandbox  string    `json:"sandbox"`
+	Repo     string    `json:"repo"`
+	Dir      string    `json:"dir"`
+	Base     string    `json:"base"`
+	Session  string    `json:"session,omitempty"`
+	Prompt   string    `json:"prompt,omitempty"`
+	Created  time.Time `json:"created"`
+	Fetched  time.Time `json:"fetched,omitzero"`
+	Applied  string    `json:"applied,omitempty"`
+	Stopped  bool      `json:"stopped,omitempty"`
 }
 
 // Tasks from before sessions were carried over kept the repository at /root/work.
@@ -99,7 +107,19 @@ func (t task) remoteCwd() string {
 	return t.Dir
 }
 
-func (t task) branch() string    { return "glia/" + t.ID }
+func (t task) localRepo() string {
+	if t.Origin != "" {
+		return t.Origin
+	}
+	return t.Repo
+}
+
+func (t task) branch() string {
+	if t.Worktree != "" {
+		return t.Worktree
+	}
+	return "glia/" + t.ID
+}
 func (t task) baseRef() string   { return "refs/glia/" + t.ID + "/base" }
 func (t task) resultRef() string { return "refs/glia/" + t.ID + "/result" }
 
@@ -268,6 +288,16 @@ func pickTask(args []string) (task, error) {
 				return t, nil
 			}
 		}
+		cwd, _ := os.Getwd()
+		origin, err := originRepo(cwd)
+		if err == nil {
+			for i := len(tasks) - 1; i >= 0; i-- {
+				t := tasks[i]
+				if !t.Stopped && t.Worktree == args[0] && t.Origin == origin {
+					return t, nil
+				}
+			}
+		}
 		return task{}, fmt.Errorf("no task %q", args[0])
 	}
 	if len(tasks) == 0 {
@@ -337,19 +367,108 @@ func isTerminal(f *os.File) bool {
 
 type launchOptions struct {
 	name, model, session string
+	worktree             string
+	check                bool
 	continueLast         bool
 	prompt               string
 	home                 bool // return to a local axon when the remote one ends
 }
 
+type worktreeCheck struct {
+	Branch  string `json:"branch"`
+	Path    string `json:"path"`
+	Running string `json:"running"`
+	origin  string
+}
+
+func originRepo(dir string) (string, error) {
+	out, err := git(dir, "worktree", "list", "--porcelain")
+	if err != nil {
+		return "", err
+	}
+	line, _, _ := strings.Cut(out, "\n")
+	root, ok := strings.CutPrefix(line, "worktree ")
+	if !ok {
+		return "", errors.New("cannot find the origin repository")
+	}
+	return root, nil
+}
+
+func reservedPath(origin, name string) string {
+	return origin + "-" + strings.ReplaceAll(name, "/", "-")
+}
+
+func checkWorktree(dir, name string) (worktreeCheck, error) {
+	result := worktreeCheck{Branch: name}
+	if _, err := git(dir, "rev-parse", "--show-toplevel"); err != nil {
+		return result, errors.New("the directory is not in a git repository")
+	}
+	if _, err := git(dir, "rev-parse", "--verify", "HEAD^{commit}"); err != nil {
+		return result, errors.New("the repository has no commits")
+	}
+	origin, err := originRepo(dir)
+	if err != nil {
+		return result, err
+	}
+	result.origin, result.Path = origin, reservedPath(origin, name)
+	if literal, err := git(dir, "check-ref-format", "--branch", name); err != nil || literal != name {
+		return result, fmt.Errorf("invalid worktree branch name %q", name)
+	}
+	tasks, err := loadTasks()
+	if err != nil {
+		return result, err
+	}
+	for _, t := range tasks {
+		if !t.Stopped && t.Worktree == name && t.Origin == origin {
+			result.Running = t.ID
+			return result, nil
+		}
+	}
+	out, err := git(origin, "worktree", "list", "--porcelain")
+	if err != nil {
+		return result, err
+	}
+	path := ""
+	for _, line := range strings.Split(out, "\n") {
+		if p, ok := strings.CutPrefix(line, "worktree "); ok {
+			path = p
+		}
+		if line == "branch refs/heads/"+name {
+			return result, fmt.Errorf("branch %s is checked out at %s; run /remote in that worktree", name, path)
+		}
+	}
+	if _, err := os.Lstat(result.Path); err == nil {
+		return result, fmt.Errorf("the reserved path already exists: %s", result.Path)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return result, err
+	}
+	return result, nil
+}
+
 func start(args []string) error {
 	fs := flag.NewFlagSet("start", flag.ExitOnError)
 	var o launchOptions
+	fs.StringVar(&o.worktree, "worktree", "", "start a named remote worktree")
+	fs.BoolVar(&o.check, "check", false, "check a remote worktree without starting it")
 	fs.StringVar(&o.name, "name", "", "task id, also the branch name after glia/")
 	fs.StringVar(&o.model, "model", "", "model as provider/model")
 	fs.BoolVar(&o.continueLast, "c", false, "continue this directory's latest axon session")
 	fs.StringVar(&o.session, "session", "", "continue this axon session id")
 	fs.Parse(args)
+	worktreeSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "worktree" {
+			worktreeSet = true
+		}
+	})
+	if worktreeSet && o.worktree == "" {
+		cwd, err := os.Getwd()
+		if err != nil {
+			return err
+		}
+		_, err = checkWorktree(cwd, "")
+		return err
+	}
 	o.prompt = strings.Join(fs.Args(), " ")
 	return launch(o)
 }
@@ -357,13 +476,45 @@ func start(args []string) error {
 func launch(o launchOptions) error {
 	name, model, session, continueLast, prompt := &o.name, &o.model, &o.session, &o.continueLast, o.prompt
 
-	c, err := loadConfig()
-	if err != nil {
-		return err
+	var c config
+	var err error
+	if o.worktree == "" && !o.check {
+		c, err = loadConfig()
+		if err != nil {
+			return err
+		}
 	}
 	cwd, err := os.Getwd()
 	if err != nil {
 		return err
+	}
+	var checked worktreeCheck
+	if o.worktree != "" {
+		checked, err = checkWorktree(cwd, o.worktree)
+		if err != nil {
+			return err
+		}
+		if o.check {
+			return json.NewEncoder(os.Stdout).Encode(checked)
+		}
+		if checked.Running != "" {
+			fmt.Printf("task %s is ready. Work in it with: glia attach %s\n", checked.Running, checked.Running)
+			return nil
+		}
+		if o.session != "" || o.continueLast {
+			return errors.New("--worktree cannot continue a local session")
+		}
+		if o.name != "" {
+			return errors.New("--worktree uses a generated task id; do not pass --name")
+		}
+	} else if o.check {
+		return errors.New("--check requires --worktree")
+	}
+	if o.worktree != "" {
+		c, err = loadConfig()
+		if err != nil {
+			return err
+		}
 	}
 	cdup, err := git(cwd, "rev-parse", "--show-cdup")
 	if err != nil {
@@ -375,6 +526,10 @@ func launch(o launchOptions) error {
 		return err
 	}
 	t := task{ID: *name, Repo: repo, Dir: cwd, Prompt: prompt, Created: time.Now()}
+	if o.worktree != "" {
+		t.Worktree, t.Origin = o.worktree, checked.origin
+		t.Repo, t.Dir = checked.Path, checked.Path
+	}
 	if t.ID == "" {
 		t.ID = t.Created.Format("0102-150405")
 	}
@@ -403,16 +558,26 @@ func launch(o launchOptions) error {
 		step("session model %s has no Soma route; using %s in the sandbox", resumedModel, chosenModel)
 	}
 
-	step("snapshot %s", repo)
-	snapshot := exec.Command("sh", "-c", snapshotScript)
-	snapshot.Dir = repo
-	snapshot.Stderr = os.Stderr
-	out, err := snapshot.Output()
-	if err != nil {
-		return fmt.Errorf("snapshot: %w", err)
+	if t.Worktree != "" {
+		t.Base, err = git(repo, "rev-parse", "--verify", "refs/heads/"+t.Worktree)
+		if err != nil {
+			t.Base, err = git(repo, "rev-parse", "HEAD")
+		}
+		if err != nil {
+			return err
+		}
+	} else {
+		step("snapshot %s", repo)
+		snapshot := exec.Command("sh", "-c", snapshotScript)
+		snapshot.Dir = repo
+		snapshot.Stderr = os.Stderr
+		out, err := snapshot.Output()
+		if err != nil {
+			return fmt.Errorf("snapshot: %w", err)
+		}
+		t.Base = strings.TrimSpace(string(out))
 	}
-	t.Base = strings.TrimSpace(string(out))
-	if _, err := git(repo, "update-ref", t.baseRef(), t.Base); err != nil {
+	if _, err := git(t.localRepo(), "update-ref", t.baseRef(), t.Base); err != nil {
 		return err
 	}
 	tmp, err := os.MkdirTemp("", "glia-")
@@ -421,7 +586,7 @@ func launch(o launchOptions) error {
 	}
 	defer os.RemoveAll(tmp)
 	bundle := filepath.Join(tmp, "in.bundle")
-	if _, err := git(repo, "bundle", "create", "-q", bundle, t.baseRef()); err != nil {
+	if _, err := git(t.localRepo(), "bundle", "create", "-q", bundle, t.baseRef()); err != nil {
 		return err
 	}
 
@@ -468,7 +633,7 @@ func launch(o launchOptions) error {
 		if !filepath.IsLocal(name) {
 			return fmt.Errorf(".glia.json: %q in \"copy\" is not a path inside the repository", name)
 		}
-		trees = append(trees, [2]string{strings.TrimPrefix(filepath.ToSlash(filepath.Join(repo, name)), "/"), filepath.Join(repo, name)})
+		trees = append(trees, [2]string{strings.TrimPrefix(filepath.ToSlash(filepath.Join(t.Repo, name)), "/"), filepath.Join(repo, name)})
 	}
 	if t.Session != "" {
 		for _, name := range sessionPaths(cwd, sessionFile, t.Session) {
@@ -483,7 +648,7 @@ func launch(o launchOptions) error {
 	for name, data := range map[string][]byte{
 		"root/.axon/models.json":   models,
 		"root/.axon/settings.json": sandboxSettings(chosenModel),
-		"root/.axon/state.json":    sandboxState(repo),
+		"root/.axon/state.json":    sandboxState(t.Repo),
 		"root/glia/prompt":         []byte(prompt),
 		"root/glia/sid":            []byte(t.Session),
 		"root/glia/model":          []byte(chosenModel),
@@ -501,10 +666,10 @@ func launch(o launchOptions) error {
 		"set -e",
 		"chmod +x " + remoteAxon,
 		`sed -i "s/__SOMA_HOST__/$SOMA_HOST/" /root/.axon/models.json`,
-		"git init -q " + quote(repo),
-		"cd " + quote(repo),
-		"git fetch -q " + remoteDir + "/in.bundle " + t.baseRef() + ":refs/heads/" + t.branch(),
-		"git checkout -q " + t.branch(),
+		"git init -q " + quote(t.Repo),
+		"cd " + quote(t.Repo),
+		"git fetch -q " + remoteDir + "/in.bundle " + quote(t.baseRef()+":refs/heads/"+t.branch()),
+		"git checkout -q " + quote(t.branch()),
 		"git config user.name " + quote(userName),
 		"git config user.email " + quote(userEmail),
 		"mkdir -p " + quote(t.Dir),
@@ -518,7 +683,7 @@ func launch(o launchOptions) error {
 	}
 	if setupCommand != "" {
 		step("set up: %s", setupCommand)
-		if _, err := r.exec(t.Sandbox, nil, "cd "+quote(repo)+" && { "+setupCommand+"\n} >"+remoteDir+"/setup.log 2>&1 || { tail -n 15 "+remoteDir+"/setup.log >&2; exit 1; }"); err != nil {
+		if _, err := r.exec(t.Sandbox, nil, "cd "+quote(t.Repo)+" && { "+setupCommand+"\n} >"+remoteDir+"/setup.log 2>&1 || { tail -n 15 "+remoteDir+"/setup.log >&2; exit 1; }"); err != nil {
 			return fmt.Errorf("setup failed, sandbox kept as task %s: %w", t.ID, err)
 		}
 	}
@@ -585,14 +750,37 @@ func remote(args []string) error {
 func list(args []string) error {
 	fs := flag.NewFlagSet("list", flag.ExitOnError)
 	all := fs.Bool("all", false, "include stopped tasks")
+	asJSON := fs.Bool("json", false, "show tasks as JSON")
+	here := fs.Bool("here", false, "only remote worktrees of this repository")
 	fs.Parse(args)
 	tasks, err := loadTasks()
 	if err != nil {
 		return err
 	}
+	origin := ""
+	if *here {
+		cwd, _ := os.Getwd()
+		origin, _ = originRepo(cwd)
+	}
+	type entry struct {
+		ID       string `json:"id"`
+		Worktree string `json:"worktree"`
+		Origin   string `json:"origin"`
+		Path     string `json:"path"`
+		Branch   string `json:"branch"`
+		Stopped  bool   `json:"stopped"`
+	}
+	entries := []entry{}
 	shown := 0
 	for _, t := range tasks {
+		if *here && (origin == "" || t.Worktree == "" || t.Origin != origin) {
+			continue
+		}
 		if t.Stopped && !*all {
+			continue
+		}
+		if *asJSON {
+			entries = append(entries, entry{t.ID, t.Worktree, t.Origin, t.Dir, t.branch(), t.Stopped})
 			continue
 		}
 		state := "running, work not fetched"
@@ -606,6 +794,9 @@ func list(args []string) error {
 		}
 		fmt.Printf("%s  %s  %s  %s\n", t.ID, t.Created.Format("2006-01-02 15:04"), filepath.Base(t.Repo), state)
 		shown++
+	}
+	if *asJSON {
+		return json.NewEncoder(os.Stdout).Encode(entries)
 	}
 	if shown == 0 && !*all {
 		fmt.Println("no running tasks (glia list --all shows stopped ones)")
@@ -859,18 +1050,35 @@ func endConnection(railwayPid int) {
 	}
 }
 
+func recoverableTaskAndConfig(args []string) (task, config, error) {
+	t, err := pickTask(args)
+	if err != nil {
+		return t, config{}, err
+	}
+	if t.Worktree == "" || !t.Stopped {
+		return taskAndConfig(args)
+	}
+	current = &t
+	c, err := loadConfig()
+	return t, c, err
+}
+
 func back(args []string) error {
-	t, c, err := taskAndConfig(args)
+	t, c, err := recoverableTaskAndConfig(args)
 	if err != nil {
 		return err
 	}
 	if t.Stopped {
-		if t.Fetched.IsZero() {
+		if t.Worktree != "" {
+			if err := recoverWorktree(&t, c); err != nil {
+				return err
+			}
+		} else if t.Fetched.IsZero() {
 			if _, err := fetchFromDropbox(&t, c); err != nil {
 				return err
 			}
 		}
-		if err := applyWork(&t); err != nil {
+		if err := returnWork(&t); err != nil {
 			return err
 		}
 		deleteFromDropbox(t, c)
@@ -879,7 +1087,11 @@ func back(args []string) error {
 	state, err := remoteState(t, railway{c})
 	if err != nil {
 		if sandboxGone(err) {
-			if t.Fetched.IsZero() {
+			if t.Worktree != "" {
+				if derr := recoverWorktree(&t, c); derr != nil {
+					return derr
+				}
+			} else if t.Fetched.IsZero() {
 				if _, derr := fetchFromDropbox(&t, c); derr != nil {
 					return err
 				}
@@ -887,7 +1099,7 @@ func back(args []string) error {
 				t.Stopped = true
 				_ = saveTask(t)
 			}
-			if err := applyWork(&t); err != nil {
+			if err := returnWork(&t); err != nil {
 				return err
 			}
 			deleteFromDropbox(t, c)
@@ -904,7 +1116,56 @@ func back(args []string) error {
 	return backTask(t, c)
 }
 
+func recoverWorktree(t *task, c config) error {
+	_, err := fetchFromDropbox(t, c)
+	if errors.Is(err, errNoSavedWork) && !t.Fetched.IsZero() {
+		step("soma holds no newer work; using the pull of %s", t.Fetched.Format("2006-01-02 15:04"))
+		t.Stopped = true
+		return saveTask(*t)
+	}
+	return err
+}
+
+func returnWork(t *task) error {
+	if t.Worktree == "" {
+		return applyWork(t)
+	}
+	return comeHomeWorktree(t)
+}
+
+func comeHomeWorktree(t *task) error {
+	if _, err := os.Lstat(t.Repo); err == nil {
+		return fmt.Errorf("the reserved path already exists: %s", t.Repo)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	head, err := sandboxHead(*t)
+	if err != nil {
+		return err
+	}
+	branch, err := git(t.localRepo(), "rev-parse", "--verify", "refs/heads/"+t.branch())
+	if err != nil || branch != head {
+		return fmt.Errorf("branch %s is not at the sandbox's HEAD; resolve its local commits before glia back", t.branch())
+	}
+	if _, err := git(t.localRepo(), "worktree", "add", t.Repo, t.branch()); err != nil {
+		return err
+	}
+	diff, err := git(t.localRepo(), "diff", "--binary", head, t.resultRef())
+	if err != nil {
+		return err
+	}
+	if diff != "" {
+		if _, err := gitInput(t.Repo, strings.NewReader(diff+"\n"), "apply"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func resumeLocalAxon(t task) error {
+	if t.Worktree != "" {
+		fmt.Printf("the worktree is at %s on branch %s\n", t.Repo, t.branch())
+	}
 	axon, err := exec.LookPath("axon")
 	if err != nil || t.Session == "" || !isTerminal(os.Stdin) || !isTerminal(os.Stdout) {
 		if t.Session != "" {
@@ -922,15 +1183,26 @@ func resumeLocalAxon(t task) error {
 // sandbox, and opens axon here on the session the sandbox continued.
 func backTask(t task, c config) error {
 	quiet = true
-	if _, err := fetchTask(&t, c); err != nil {
+	if t.Worktree != "" && t.Stopped {
+		if err := recoverWorktree(&t, c); err != nil {
+			return err
+		}
+	} else if _, err := fetchTask(&t, c); err != nil {
+		if t.Worktree == "" || !sandboxGone(err) {
+			return fmt.Errorf("the sandbox is kept: %w", err)
+		}
+		if err := recoverWorktree(&t, c); err != nil {
+			return err
+		}
+	}
+	if err := returnWork(&t); err != nil {
 		return fmt.Errorf("the sandbox is kept: %w", err)
 	}
-	if err := applyWork(&t); err != nil {
-		return fmt.Errorf("the sandbox is kept: %w", err)
-	}
-	r := railway{c}
-	if _, err := r.run(nil, r.args([]string{"destroy", t.Sandbox})); err != nil {
-		return err
+	if !t.Stopped {
+		r := railway{c}
+		if _, err := r.run(nil, r.args([]string{"destroy", t.Sandbox})); err != nil {
+			return err
+		}
 	}
 	t.Stopped = true
 	if err := saveTask(t); err != nil {
@@ -944,7 +1216,9 @@ func backTask(t task, c config) error {
 func preview(args []string) error {
 	var id, ports []string
 	for _, a := range args {
-		if strings.Trim(a, "0123456789:") == "" {
+		if candidate, err := pickTask([]string{a}); err == nil {
+			id = append(id, candidate.ID)
+		} else if strings.Trim(a, "0123456789:") == "" {
 			ports = append(ports, a)
 		} else {
 			id = append(id, a)
@@ -995,7 +1269,7 @@ func preview(args []string) error {
 }
 
 func fetch(args []string) error {
-	t, c, err := taskAndConfig(args)
+	t, c, err := recoverableTaskAndConfig(args)
 	if err != nil {
 		return err
 	}
@@ -1007,6 +1281,8 @@ func fetch(args []string) error {
 	if err != nil && sandboxGone(err) {
 		if _, derr := fetchFromDropbox(&t, c); derr == nil {
 			return nil
+		} else if t.Worktree != "" {
+			return derr
 		}
 	}
 	return err
@@ -1037,6 +1313,15 @@ func fetchTask(t *task, c config) (bool, error) {
 	changed := out != "NOCHANGE"
 	if !changed {
 		step("the sandbox changed no files")
+		if t.Worktree != "" {
+			previous, _ := git(t.localRepo(), "rev-parse", "-q", "--verify", t.resultRef())
+			if _, err := git(t.localRepo(), "update-ref", t.resultRef(), t.Base); err != nil {
+				return false, err
+			}
+			if err := landWorktreeBranch(*t, previous); err != nil {
+				return false, err
+			}
+		}
 	} else {
 		if out != "BUNDLE_READY" {
 			return false, errors.New("the sandbox did not confirm that its work bundle is ready")
@@ -1070,27 +1355,77 @@ func landWork(t task, data []byte) error {
 	if err := os.WriteFile(bundle, data, 0o600); err != nil {
 		return err
 	}
-	previous, _ := git(t.Repo, "rev-parse", "-q", "--verify", t.resultRef())
-	if _, err := git(t.Repo, "-c", "fetch.fsckObjects=true", "fetch", "-q", bundle, "+refs/glia/out:"+t.resultRef()); err != nil {
+	previous, _ := git(t.localRepo(), "rev-parse", "-q", "--verify", t.resultRef())
+	if _, err := git(t.localRepo(), "-c", "fetch.fsckObjects=true", "fetch", "-q", bundle, "+refs/glia/out:"+t.resultRef()); err != nil {
 		return err
 	}
-	stat, _ := git(t.Repo, "diff", "--stat", t.Base, t.resultRef())
+	if t.Worktree != "" {
+		result, _ := git(t.localRepo(), "rev-parse", t.resultRef())
+		if result == t.Base {
+			step("the sandbox changed no files")
+		}
+	}
+	stat, _ := git(t.localRepo(), "diff", "--stat", t.Base, t.resultRef())
 	fmt.Printf("%s\n", stat)
+	if t.Worktree != "" {
+		return landWorktreeBranch(t, previous)
+	}
 	if quiet {
-		git(t.Repo, "branch", "-f", t.branch(), t.resultRef())
+		git(t.localRepo(), "branch", "-f", t.branch(), t.resultRef())
 		return nil
 	}
-	if commits, _ := git(t.Repo, "log", "--oneline", "--grep", "^glia: uncommitted work$", "--invert-grep", t.Base+".."+t.resultRef()); commits != "" {
+	if commits, _ := git(t.localRepo(), "log", "--oneline", "--grep", "^glia: uncommitted work$", "--invert-grep", t.Base+".."+t.resultRef()); commits != "" {
 		fmt.Printf("commits made in the sandbox:\n%s\n", commits)
 	}
 	// Move the branch only when it holds nothing but earlier fetched work.
-	current, _ := git(t.Repo, "rev-parse", "-q", "--verify", "refs/heads/"+t.branch())
-	_, notAncestor := git(t.Repo, "merge-base", "--is-ancestor", "refs/heads/"+t.branch(), t.resultRef())
+	current, _ := git(t.localRepo(), "rev-parse", "-q", "--verify", "refs/heads/"+t.branch())
+	_, notAncestor := git(t.localRepo(), "merge-base", "--is-ancestor", "refs/heads/"+t.branch(), t.resultRef())
 	if current != "" && current != previous && notAncestor != nil {
 		fmt.Printf("branch %s has commits of its own and was not moved. The work is at %s.\n", t.branch(), t.resultRef())
 		return nil
 	}
-	if _, err := git(t.Repo, "branch", "-f", t.branch(), t.resultRef()); err != nil {
+	if _, err := git(t.localRepo(), "branch", "-f", t.branch(), t.resultRef()); err != nil {
+		fmt.Printf("branch %s was not moved (%v). The work is at %s.\n", t.branch(), err, t.resultRef())
+		return nil
+	}
+	fmt.Printf("the work is on branch %s; nothing was checked out.\n", t.branch())
+	return nil
+}
+
+func sandboxHead(t task) (string, error) {
+	result, err := git(t.localRepo(), "rev-parse", "--verify", t.resultRef())
+	if err != nil {
+		return "", err
+	}
+	subject, err := git(t.localRepo(), "show", "-s", "--format=%s", result)
+	if err != nil {
+		return "", err
+	}
+	if subject == "glia: uncommitted work" {
+		return git(t.localRepo(), "rev-parse", result+"^1")
+	}
+	return result, nil
+}
+
+func landWorktreeBranch(t task, previous string) error {
+	head, err := sandboxHead(t)
+	if err != nil {
+		return err
+	}
+	previousHead := previous
+	if previous != "" {
+		subject, _ := git(t.localRepo(), "show", "-s", "--format=%s", previous)
+		if subject == "glia: uncommitted work" {
+			previousHead, _ = git(t.localRepo(), "rev-parse", previous+"^1")
+		}
+	}
+	current, _ := git(t.localRepo(), "rev-parse", "-q", "--verify", "refs/heads/"+t.branch())
+	_, notAncestor := git(t.localRepo(), "merge-base", "--is-ancestor", current, head)
+	if current != "" && current != previousHead && notAncestor != nil {
+		fmt.Printf("branch %s has commits of its own and was not moved. The work is at %s.\n", t.branch(), t.resultRef())
+		return nil
+	}
+	if _, err := git(t.localRepo(), "branch", "-f", t.branch(), head); err != nil {
 		fmt.Printf("branch %s was not moved (%v). The work is at %s.\n", t.branch(), err, t.resultRef())
 		return nil
 	}
@@ -1099,6 +1434,13 @@ func landWork(t task, data []byte) error {
 }
 
 func apply(args []string) error {
+	t, err := pickTask(args)
+	if err != nil {
+		return err
+	}
+	if t.Worktree != "" {
+		return fmt.Errorf("use glia back %s to bring the worktree home", t.Worktree)
+	}
 	t, c, err := taskAndConfig(args)
 	if err != nil {
 		return err
@@ -1128,7 +1470,10 @@ func apply(args []string) error {
 // applyWork puts what the sandbox changed since the last apply into the
 // working tree.
 func applyWork(t *task) error {
-	result, err := git(t.Repo, "rev-parse", "-q", "--verify", t.resultRef())
+	if t.Worktree != "" {
+		return fmt.Errorf("use glia back %s to bring the worktree home", t.Worktree)
+	}
+	result, err := git(t.localRepo(), "rev-parse", "-q", "--verify", t.resultRef())
 	if err != nil {
 		return nil
 	}
@@ -1136,7 +1481,7 @@ func applyWork(t *task) error {
 	if from == "" {
 		from = t.Base
 	}
-	diff, err := git(t.Repo, "diff", "--binary", from, result)
+	diff, err := git(t.localRepo(), "diff", "--binary", from, result)
 	if err != nil {
 		return err
 	}
@@ -1144,10 +1489,10 @@ func applyWork(t *task) error {
 		return nil
 	}
 	patch := diff + "\n"
-	if _, err := gitInput(t.Repo, strings.NewReader(patch), "apply", "--check"); err != nil {
+	if _, err := gitInput(t.localRepo(), strings.NewReader(patch), "apply", "--check"); err != nil {
 		return fmt.Errorf("the changes do not fit the working tree as it is now; merge branch %s instead (%v)", t.branch(), err)
 	}
-	if _, err := gitInput(t.Repo, strings.NewReader(patch), "apply"); err != nil {
+	if _, err := gitInput(t.localRepo(), strings.NewReader(patch), "apply"); err != nil {
 		return err
 	}
 	step("the changes are in your working tree, uncommitted")

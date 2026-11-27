@@ -15,12 +15,14 @@ import (
 )
 
 const (
-	somaProtocolHeader   = "Soma-Protocol"
-	somaProtocolVersion  = "1"
-	somaArtifactSHA256   = "Soma-Artifact-SHA256"
-	dropboxBundleName    = "bundle"
-	dropboxSessionsName  = "sessions.tar"
+	somaProtocolHeader  = "Soma-Protocol"
+	somaProtocolVersion = "1"
+	somaArtifactSHA256  = "Soma-Artifact-SHA256"
+	dropboxBundleName   = "bundle"
+	dropboxSessionsName = "sessions.tar"
 )
+
+var errNoSavedWork = errors.New("no saved work found on soma")
 
 // somaEndpoint returns the base URL and bearer token for the user's soma
 // server: explicit somaUrl/somaToken from ~/.glia/config.json, else the first
@@ -115,7 +117,10 @@ func fetchFromDropbox(t *task, c config) (bool, error) {
 		return false, err
 	}
 	if !hasBundle && !hasSessions {
-		return false, fmt.Errorf("no saved work found on soma for task %s", t.ID)
+		if t.Worktree != "" {
+			return false, fmt.Errorf("%w for task %s; work since the last pull is lost", errNoSavedWork, t.ID)
+		}
+		return false, fmt.Errorf("%w for task %s", errNoSavedWork, t.ID)
 	}
 	if hasBundle {
 		if err := landWork(*t, bundle); err != nil {
@@ -123,6 +128,14 @@ func fetchFromDropbox(t *task, c config) (bool, error) {
 		}
 	} else {
 		step("the sandbox changed no files")
+		if t.Worktree != "" {
+			if _, err := git(t.localRepo(), "update-ref", t.resultRef(), t.Base); err != nil {
+				return false, err
+			}
+			if err := landWorktreeBranch(*t, ""); err != nil {
+				return false, err
+			}
+		}
 	}
 	if hasSessions {
 		newest, err := importSessions(*t, sessions)

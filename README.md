@@ -56,6 +56,8 @@ A repository can add a `.glia.json` at its root. Every key is optional:
 
 | In axon | What happens |
 | --- | --- |
+| `/remote:<name> [prompt]` | Starts or reconnects to a named remote worktree with a fresh session. The local session stays open. |
+| `/local:<name>` | Brings a remote worktree home to its reserved local path. |
 | `/remote` | The session moves into a sandbox, and the sandbox's axon opens in the same terminal. Its status line starts with `remote <task>`. |
 | `/remote <prompt>` | The session moves into a sandbox and axon works on the prompt there without a terminal. Glia shows each step as it happens. If you stay until it finishes, the work comes home as with `/local`. Ctrl+C stops the watching, not the work: you can close the machine, and `glia watch` or `glia back` picks it up later. |
 | `/local` or `/quit`, inside the sandbox | The sandbox's changes land in your working tree, uncommitted. The sandbox is destroyed, and axon opens on your machine on the same session. |
@@ -71,19 +73,35 @@ Run these in the repository you want to work on.
 | --- | --- |
 | `glia start "<prompt>"` | Copies the repository, including uncommitted and untracked files, into a new sandbox and lets axon work on the prompt without you. |
 | `glia start` | Copies the repository and opens axon in the sandbox. |
+| `glia start --worktree NAME` | Starts a named remote worktree without creating a local branch or directory. An optional prompt runs unattended. |
+| `glia start --worktree NAME --check` | Checks the name and reserved path without starting anything. Prints JSON with `branch`, `path`, and `running`. |
 | `glia start -c ["<prompt>"]` | The same, but continues this directory's latest axon session, so the sandbox knows the conversation so far. Quit the local axon first. `--session <id>` picks another session. |
 | `glia status` | Shows what the task is doing and what it changed. |
 | `glia watch` | Follows a task that works on a prompt until it finishes. Ctrl+C stops the watching, not the work. |
 | `glia attach` | Opens axon in the sandbox. Closing the terminal leaves it running; `glia attach` again returns to it. |
 | `glia preview [port]` | Forwards sandbox ports to this machine until you press Ctrl+C. |
-| `glia fetch` | Brings the work back as branch `glia/<id>`, and the axon session with it. It checks out nothing. |
+| `glia fetch` | Pulls work and sessions without checking anything out. Moved sessions land on `glia/<id>`; remote worktrees update their named branch. |
 | `glia apply` | Fetches, then puts the sandbox's changes into your working tree, uncommitted. |
-| `glia back` | What `/local` does: applies the work, destroys the sandbox, and opens axon here on the session. It refuses while axon still works or is open in the sandbox. |
+| `glia back` | Applies moved-session changes or creates the named local worktree, then destroys the sandbox and resumes axon. Refuses while axon is working or open. |
 | `glia remote` | What `/remote` runs. |
 | `glia stop` | Fetches, then destroys the sandbox. `--discard` skips the fetch. |
-| `glia list` | Lists running tasks; `--all` includes stopped ones. |
+| `glia list` | Lists running tasks; `--all` includes stopped ones. `--json` prints task records; `--here` selects remote worktrees of this origin repository. |
 
 `start` also takes `--name <id>` and `--model <provider/model>`. The other commands take a task ID and default to the newest running task of the directory you are in.
+
+`fetch`, `back`, `rpc`, `status`, `stop`, `watch`, and `preview` also accept a running worktree name from the current origin repository. Exact task IDs take precedence.
+
+## Remote worktrees
+
+Replace `NAME` with a literal branch name, such as `frontend` or `feat/frontend`. A remote worktree starts from your checkout's `HEAD`, without uncommitted or untracked files, and carries no local session. An existing branch starts from its tip instead. If that branch is checked out anywhere, glia refuses and names the worktree where you can run `/remote`.
+
+The origin is the main worktree root, even when you start from a linked worktree. The reserved path is the origin path followed by `-NAME`, with each `/` in the name replaced by `-`. No local branch or directory is created at start. An existing reserved path prevents starting. Starting the same running name in the same origin reports the existing task and ignores the prompt.
+
+`glia fetch NAME` moves the branch to the sandbox's committed `HEAD`. Uncommitted sandbox changes stay at `refs/glia/<id>/result`. If the local branch diverged or is checked out, glia leaves it alone and reports the result ref.
+
+`glia back NAME` pulls, creates the worktree at the reserved path, and applies the remaining changes there, uncommitted. It then destroys the sandbox and resumes its session. If the path exists or the branch cannot move to the sandbox's `HEAD`, the sandbox is kept. `glia apply` refuses remote worktrees; use `glia back` instead.
+
+While connected through axon, Ctrl+E and `/detach` pull and detach without destroying a remote worktree. `/local` comes home. These behaviors do not change moved sessions.
 
 ## How it works
 
