@@ -36,12 +36,24 @@ func (r railway) run(stdin io.Reader, args []string) (string, error) {
 // create starts a sandbox on the soma service's private network. Railway
 // resolves the token and the address itself, so glia never reads them.
 func (r railway) create() (string, error) {
-	created, err := r.run(nil, r.args([]string{"create"},
+	return r.createWithCheckpoint("")
+}
+
+func (r railway) createWithCheckpoint(checkpoint string) (string, error) {
+	if checkpoint == "" && r.c.Region != "" {
+		return r.createInRegion(r.c.Region)
+	}
+	args := []string{
 		"--private-network",
 		"--idle-timeout-minutes", fmt.Sprint(r.c.IdleMinutes),
-		"--variable", "SOMA_TOKEN="+r.c.SomaService+".SOMA_TOKEN",
-		"--variable", "SOMA_HOST="+r.c.SomaService+".RAILWAY_PRIVATE_DOMAIN",
-		"--json"))
+		"--variable", "SOMA_TOKEN=" + r.c.SomaService + ".SOMA_TOKEN",
+		"--variable", "SOMA_HOST=" + r.c.SomaService + ".RAILWAY_PRIVATE_DOMAIN",
+		"--json",
+	}
+	if checkpoint != "" {
+		args = append([]string{"--checkpoint", checkpoint}, args...)
+	}
+	created, err := r.run(nil, r.args([]string{"create"}, args...))
 	if err != nil {
 		return "", err
 	}
@@ -53,6 +65,124 @@ func (r railway) create() (string, error) {
 		return "", fmt.Errorf("unexpected answer from sandbox create: %s", lastLines(created, 6))
 	}
 	return sandbox.ID, nil
+}
+
+func (r railway) api(query string, variables any) ([]byte, error) {
+	args := []string{"api", query}
+	if variables != nil {
+		varsJSON, err := json.Marshal(variables)
+		if err != nil {
+			return nil, err
+		}
+		args = append(args, "--variables", string(varsJSON))
+	}
+	out, err := r.run(nil, args)
+	if err != nil {
+		return nil, err
+	}
+	begin := strings.Index(out, "{")
+	if begin < 0 {
+		return nil, fmt.Errorf("unexpected answer from railway api: %s", lastLines(out, 6))
+	}
+	return []byte(out[begin:]), nil
+}
+
+func (r railway) environmentID() (string, error) {
+	const query = `query($id: String!) { project(id: $id) { environments { edges { node { id name } } } } }`
+	raw, err := r.api(query, map[string]any{"id": r.c.Project})
+	if err != nil {
+		return "", err
+	}
+	var resp struct {
+		Data struct {
+			Project struct {
+				Environments struct {
+					Edges []struct {
+						Node struct {
+							ID   string `json:"id"`
+							Name string `json:"name"`
+						} `json:"node"`
+					} `json:"edges"`
+				} `json:"environments"`
+			} `json:"project"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return "", fmt.Errorf("parse railway environments: %w", err)
+	}
+	for _, e := range resp.Data.Project.Environments.Edges {
+		if e.Node.ID == r.c.Environment || e.Node.Name == r.c.Environment {
+			return e.Node.ID, nil
+		}
+	}
+	return "", fmt.Errorf("railway environment %q not found in project %s", r.c.Environment, r.c.Project)
+}
+
+func (r railway) createInRegion(region string) (string, error) {
+	envID, err := r.environmentID()
+	if err != nil {
+		return "", err
+	}
+	const mutation = `mutation($input: SandboxCreateInput!) { sandboxCreate(input: $input) { id status region } }`
+	input := map[string]any{
+		"environmentId":      envID,
+		"region":             region,
+		"networkIsolation":   "PRIVATE",
+		"idleTimeoutMinutes": r.c.IdleMinutes,
+		"variables": map[string]string{
+			"SOMA_TOKEN": fmt.Sprintf("${{%s.SOMA_TOKEN}}", r.c.SomaService),
+			"SOMA_HOST":  fmt.Sprintf("${{%s.RAILWAY_PRIVATE_DOMAIN}}", r.c.SomaService),
+		},
+	}
+	raw, err := r.api(mutation, map[string]any{"input": input})
+	if err != nil {
+		return "", err
+	}
+	var resp struct {
+		Data struct {
+			SandboxCreate struct {
+				ID     string `json:"id"`
+				Status string `json:"status"`
+			} `json:"sandboxCreate"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil || resp.Data.SandboxCreate.ID == "" {
+		return "", fmt.Errorf("unexpected answer from sandboxCreate: %s", lastLines(string(raw), 6))
+	}
+	id := resp.Data.SandboxCreate.ID
+	status := resp.Data.SandboxCreate.Status
+	const pollQuery = `query($e: String!, $id: String!) { sandbox(environmentId: $e, id: $id) { status } }`
+	deadline := time.Now().Add(90 * time.Second)
+	for status != "RUNNING" {
+		if status == "FAILED" || status == "DESTROYED" {
+			return "", fmt.Errorf("sandbox %s entered status %s", id, status)
+		}
+		if time.Now().After(deadline) {
+			return "", fmt.Errorf("sandbox %s did not reach RUNNING (last status: %s)", id, status)
+		}
+		time.Sleep(500 * time.Millisecond)
+		pollRaw, err := r.api(pollQuery, map[string]any{"e": envID, "id": id})
+		if err != nil {
+			return "", err
+		}
+		var pollResp struct {
+			Data struct {
+				Sandbox struct {
+					Status string `json:"status"`
+				} `json:"sandbox"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(pollRaw, &pollResp); err != nil {
+			return "", fmt.Errorf("parse sandbox status: %w", err)
+		}
+		status = pollResp.Data.Sandbox.Status
+	}
+	return id, nil
+}
+
+func (r railway) checkpointCreate(sandboxID, name string) error {
+	_, err := r.run(nil, r.args([]string{"checkpoint", "create", name, "--id", sandboxID}))
+	return err
 }
 
 func (r railway) waitRunning(id string) error {
@@ -68,6 +198,38 @@ func (r railway) waitRunning(id string) error {
 
 func (r railway) exec(id string, stdin io.Reader, script string) (string, error) {
 	return r.run(stdin, r.args([]string{"exec", "--id", id}, "--", script))
+}
+
+// execRetryStartup runs script with optional stdin bytes, retrying briefly only
+// if the newly created sandbox has not finished booting yet.
+func (r railway) execRetryStartup(id string, stdin []byte, script string) error {
+	var err error
+	for attempt := range 20 {
+		var rd io.Reader
+		if stdin != nil {
+			rd = bytes.NewReader(stdin)
+		}
+		if _, err = r.exec(id, rd, script); err == nil {
+			return nil
+		}
+		if !sandboxStarting(err) {
+			return err
+		}
+		if attempt < 19 {
+			time.Sleep(time.Second)
+		}
+	}
+	return fmt.Errorf("sandbox %s did not become ready: %w", id, err)
+}
+
+func sandboxStarting(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "not running") ||
+		strings.Contains(msg, "starting") ||
+		strings.Contains(msg, "connection refused")
 }
 
 const downloadChunkSize = 32 * 1024

@@ -56,6 +56,7 @@ Without an id, a command uses the newest running task of this directory.
 type config struct {
 	Project     string            `json:"project"`
 	Environment string            `json:"environment"`
+	Region      string            `json:"region,omitempty"`
 	SomaService string            `json:"somaService"`
 	SomaURL     string            `json:"somaUrl,omitempty"`
 	SomaToken   string            `json:"somaToken,omitempty"`
@@ -558,61 +559,132 @@ func launch(o launchOptions) error {
 		step("session model %s has no Soma route; using %s in the sandbox", resumedModel, chosenModel)
 	}
 
+	userHome, _ := os.UserHomeDir()
+	for _, name := range c.Home {
+		if !filepath.IsLocal(name) {
+			return fmt.Errorf("config: %q in \"home\" is not a path inside the home directory", name)
+		}
+	}
+	for _, name := range rc.Copy {
+		if !filepath.IsLocal(name) {
+			return fmt.Errorf(".glia.json: %q in \"copy\" is not a path inside the repository", name)
+		}
+	}
+	setupCommand := detectSetup(repo)
+	if rc.Setup != nil {
+		setupCommand = *rc.Setup
+	}
+	cpName := checkpointName(t.localRepo(), setupCommand, c.Region)
+	cpMeta, hasCP := loadCheckpoints()[cpName]
+
+	step("create sandbox next to %s", c.SomaService)
+	r := railway{c}
+	type createResult struct {
+		id     string
+		usedCP bool
+		err    error
+	}
+	createdCh := make(chan createResult, 1)
+	go func() {
+		if hasCP {
+			if id, err := r.createWithCheckpoint(cpName); err == nil {
+				createdCh <- createResult{id: id, usedCP: true}
+				return
+			}
+			deleteCheckpointMeta(cpName)
+		}
+		id, err := r.create()
+		createdCh <- createResult{id: id, usedCP: false, err: err}
+	}()
+	cleanupCreated := func() {
+		res := <-createdCh
+		if res.err == nil && res.id != "" {
+			_, _ = r.run(nil, r.args([]string{"destroy", res.id}))
+		}
+	}
+
+	// Prepare git base, linux axon binary, and hashes in parallel while the sandbox boots.
+	axon := filepath.Join(home(), "axon-linux-amd64")
+	type buildResult struct {
+		sha string
+		err error
+	}
+	buildCh := make(chan buildResult, 1)
+	go func() {
+		build := exec.Command("go", "build", "-trimpath", "-ldflags", "-s -w", "-o", axon, "./cmd/axon")
+		build.Dir = c.AxonRepo
+		build.Env = append(os.Environ(), "GOOS=linux", "GOARCH=amd64", "CGO_ENABLED=0", "GOFLAGS=-mod=readonly")
+		if msg, err := build.CombinedOutput(); err != nil {
+			buildCh <- buildResult{err: fmt.Errorf("build axon: %s", lastLines(string(msg), 10))}
+			return
+		}
+		sha, err := sha256File(axon)
+		buildCh <- buildResult{sha: sha, err: err}
+	}()
+
+	type homeHashResult struct {
+		sha string
+		err error
+	}
+	homeCh := make(chan homeHashResult, 1)
+	go func() {
+		sha, err := sha256Home(userHome, c.Home)
+		homeCh <- homeHashResult{sha: sha, err: err}
+	}()
+
 	if t.Worktree != "" {
 		t.Base, err = git(repo, "rev-parse", "--verify", "refs/heads/"+t.Worktree)
 		if err != nil {
 			t.Base, err = git(repo, "rev-parse", "HEAD")
 		}
 		if err != nil {
+			<-buildCh
+			<-homeCh
+			cleanupCreated()
 			return err
 		}
 	} else {
-		step("snapshot %s", repo)
 		snapshot := exec.Command("sh", "-c", snapshotScript)
 		snapshot.Dir = repo
 		snapshot.Stderr = os.Stderr
 		out, err := snapshot.Output()
 		if err != nil {
+			<-buildCh
+			<-homeCh
+			cleanupCreated()
 			return fmt.Errorf("snapshot: %w", err)
 		}
 		t.Base = strings.TrimSpace(string(out))
 	}
 	if _, err := git(t.localRepo(), "update-ref", t.baseRef(), t.Base); err != nil {
+		<-buildCh
+		<-homeCh
+		cleanupCreated()
 		return err
 	}
 	tmp, err := os.MkdirTemp("", "glia-")
 	if err != nil {
+		<-buildCh
+		<-homeCh
+		cleanupCreated()
 		return err
 	}
 	defer os.RemoveAll(tmp)
-	bundle := filepath.Join(tmp, "in.bundle")
-	if _, err := git(t.localRepo(), "bundle", "create", "-q", bundle, t.baseRef()); err != nil {
-		return err
+
+	userName, _ := git(repo, "config", "user.name")
+	userEmail, _ := git(repo, "config", "user.email")
+
+	bRes := <-buildCh
+	hRes := <-homeCh
+	if bRes.err != nil {
+		cleanupCreated()
+		return bRes.err
+	}
+	if hRes.err != nil {
+		cleanupCreated()
+		return hRes.err
 	}
 
-	step("build axon for linux")
-	axon := filepath.Join(home(), "axon-linux-amd64")
-	build := exec.Command("go", "build", "-trimpath", "-ldflags", "-s -w", "-o", axon, "./cmd/axon")
-	build.Dir = c.AxonRepo
-	build.Env = append(os.Environ(), "GOOS=linux", "GOARCH=amd64", "CGO_ENABLED=0", "GOFLAGS=-mod=readonly")
-	if msg, err := build.CombinedOutput(); err != nil {
-		return fmt.Errorf("build axon: %s", lastLines(string(msg), 10))
-	}
-
-	step("create sandbox next to %s", c.SomaService)
-	r := railway{c}
-	t.Sandbox, err = r.create()
-	if err != nil {
-		return err
-	}
-	if err := saveTask(t); err != nil {
-		return err
-	}
-	if err := r.waitRunning(t.Sandbox); err != nil {
-		return err
-	}
-
-	step("upload axon and the repository")
 	providers := map[string]any{}
 	for entry, upstream := range c.Providers {
 		providers[entry] = map[string]string{
@@ -620,71 +692,210 @@ func launch(o launchOptions) error {
 		}
 	}
 	models, _ := json.Marshal(map[string]any{"providers": providers})
-	up := newArchive()
-	userHome, _ := os.UserHomeDir()
-	trees := [][2]string{{"root/bin/axon", axon}, {"root/glia/in.bundle", bundle}}
-	for _, name := range c.Home {
-		if !filepath.IsLocal(name) {
-			return fmt.Errorf("config: %q in \"home\" is not a path inside the home directory", name)
-		}
-		trees = append(trees, [2]string{"root/" + filepath.ToSlash(name), filepath.Join(userHome, name)})
-	}
-	for _, name := range rc.Copy {
-		if !filepath.IsLocal(name) {
-			return fmt.Errorf(".glia.json: %q in \"copy\" is not a path inside the repository", name)
-		}
-		trees = append(trees, [2]string{strings.TrimPrefix(filepath.ToSlash(filepath.Join(t.Repo, name)), "/"), filepath.Join(repo, name)})
-	}
-	if t.Session != "" {
-		for _, name := range sessionPaths(cwd, sessionFile, t.Session) {
-			trees = append(trees, [2]string{"root/.axon/sessions/" + filepath.ToSlash(name), filepath.Join(axonHome(), "sessions", name)})
-		}
-	}
-	for _, tree := range trees {
-		if err := up.tree(tree[0], tree[1]); err != nil {
-			return err
-		}
-	}
-	for name, data := range map[string][]byte{
+	taskBytes := map[string][]byte{
 		"root/.axon/models.json":   models,
 		"root/.axon/settings.json": sandboxSettings(chosenModel),
 		"root/.axon/state.json":    sandboxState(t.Repo),
 		"root/glia/prompt":         []byte(prompt),
 		"root/glia/sid":            []byte(t.Session),
 		"root/glia/model":          []byte(chosenModel),
-	} {
-		if err := up.bytes(name, data); err != nil {
+	}
+	var taskTrees [][2]string
+	for _, name := range rc.Copy {
+		taskTrees = append(taskTrees, [2]string{strings.TrimPrefix(filepath.ToSlash(filepath.Join(t.Repo, name)), "/"), filepath.Join(repo, name)})
+	}
+	if t.Session != "" {
+		for _, name := range sessionPaths(cwd, sessionFile, t.Session) {
+			taskTrees = append(taskTrees, [2]string{"root/.axon/sessions/" + filepath.ToSlash(name), filepath.Join(axonHome(), "sessions", name)})
+		}
+	}
+
+	// Pre-build the expected archive while waiting for sandbox creation.
+	bundle := filepath.Join(tmp, "in.bundle")
+	bundleMode := "full" // "none", "inc", or "full"
+	if hasCP && cpMeta.BaseCommit != "" {
+		if t.Base == cpMeta.BaseCommit {
+			bundleMode = "none"
+		} else if _, err := git(t.localRepo(), "merge-base", "--is-ancestor", cpMeta.BaseCommit, t.Base); err == nil {
+			bundleMode = "inc"
+		}
+	}
+	if bundleMode == "inc" {
+		if _, err := git(t.localRepo(), "bundle", "create", "-q", bundle, t.baseRef(), "^"+cpMeta.BaseCommit); err != nil {
+			bundleMode = "full"
+		}
+	}
+	if bundleMode == "full" {
+		if _, err := git(t.localRepo(), "bundle", "create", "-q", bundle, t.baseRef()); err != nil {
+			cleanupCreated()
 			return err
 		}
 	}
-	if err := up.send(r, t.Sandbox); err != nil {
+
+	created := <-createdCh
+	if created.err != nil {
+		return created.err
+	}
+	t.Sandbox = created.id
+	if err := saveTask(t); err != nil {
 		return err
 	}
-	userName, _ := git(repo, "config", "user.name")
-	userEmail, _ := git(repo, "config", "user.email")
-	setup := strings.Join([]string{
-		"set -e",
-		"chmod +x " + remoteAxon,
-		`sed -i "s/__SOMA_HOST__/$SOMA_HOST/" /root/.axon/models.json`,
-		"git init -q " + quote(t.Repo),
-		"cd " + quote(t.Repo),
-		"git fetch -q " + remoteDir + "/in.bundle " + quote(t.baseRef()+":refs/heads/"+t.branch()),
-		"git checkout -q " + quote(t.branch()),
-		"git config user.name " + quote(userName),
-		"git config user.email " + quote(userEmail),
-		"mkdir -p " + quote(t.Dir),
-	}, "\n")
-	if _, err := r.exec(t.Sandbox, nil, setup); err != nil {
-		return err
-	}
-	setupCommand := detectSetup(repo)
-	if rc.Setup != nil {
-		setupCommand = *rc.Setup
-	}
-	if setupCommand != "" {
-		step("set up: %s", setupCommand)
-		if _, err := r.exec(t.Sandbox, nil, "cd "+quote(t.Repo)+" && { "+setupCommand+"\n} >"+remoteDir+"/setup.log 2>&1 || { tail -n 15 "+remoteDir+"/setup.log >&2; exit 1; }"); err != nil {
-			return fmt.Errorf("setup failed, sandbox kept as task %s: %w", t.ID, err)
+
+	step("upload axon and the repository")
+	if created.usedCP {
+		up := newArchive()
+		if bRes.sha != cpMeta.AxonSHA256 {
+			if err := up.tree("root/bin/axon", axon); err != nil {
+				return err
+			}
+		}
+		if hRes.sha != cpMeta.HomeSHA256 {
+			for _, name := range c.Home {
+				if err := up.tree("root/"+filepath.ToSlash(name), filepath.Join(userHome, name)); err != nil {
+					return err
+				}
+			}
+		}
+		if bundleMode != "none" {
+			if err := up.tree("root/glia/in.bundle", bundle); err != nil {
+				return err
+			}
+		}
+		for _, tree := range taskTrees {
+			if err := up.tree(tree[0], tree[1]); err != nil {
+				return err
+			}
+		}
+		for name, data := range taskBytes {
+			if err := up.bytes(name, data); err != nil {
+				return err
+			}
+		}
+		setupLines := []string{
+			"set -e",
+			"chmod +x " + remoteAxon,
+			`sed -i "s/__SOMA_HOST__/$SOMA_HOST/" /root/.axon/models.json`,
+			"git init -q " + quote(t.Repo),
+			"cd " + quote(t.Repo),
+		}
+		switch bundleMode {
+		case "none":
+			setupLines = append(setupLines,
+				"git fetch -q "+remoteCacheRepo+" refs/heads/glia-base:refs/heads/"+quote(t.branch()),
+			)
+		case "inc":
+			setupLines = append(setupLines,
+				"git fetch -q "+remoteCacheRepo+" refs/heads/glia-base:refs/glia/cache-base",
+				"git fetch -q "+remoteDir+"/in.bundle "+quote(t.baseRef()+":refs/heads/"+t.branch()),
+				"git update-ref -d refs/glia/cache-base",
+				"rm -f "+remoteDir+"/in.bundle",
+			)
+		default:
+			setupLines = append(setupLines,
+				"git fetch -q "+remoteDir+"/in.bundle "+quote(t.baseRef()+":refs/heads/"+t.branch()),
+				"rm -f "+remoteDir+"/in.bundle",
+			)
+		}
+		setupLines = append(setupLines,
+			"git checkout -q "+quote(t.branch()),
+			"git config user.name "+quote(userName),
+			"git config user.email "+quote(userEmail),
+			"mkdir -p "+quote(t.Dir),
+		)
+		if setupCommand != "" && !cpMeta.GlobalSetup {
+			setupLines = append(setupLines,
+				"cd "+quote(t.Repo)+" && { "+setupCommand+"\n} >"+remoteDir+"/setup.log 2>&1 || { echo GLIA_SETUP_FAILED >&2; tail -n 15 "+remoteDir+"/setup.log >&2; exit 1; }",
+			)
+		}
+		if err := up.sendAndExec(r, t.Sandbox, strings.Join(setupLines, "\n")); err != nil {
+			if setupCommand != "" && strings.Contains(err.Error(), "GLIA_SETUP_FAILED") {
+				return fmt.Errorf("setup failed, sandbox kept as task %s: %w", t.ID, err)
+			}
+			return err
+		}
+	} else {
+		// Cold boot: ensure we have a full bundle, populate base state, capture a
+		// clean checkpoint (without secrets/sessions/copy files), then apply task files.
+		if bundleMode != "full" {
+			if _, err := git(t.localRepo(), "bundle", "create", "-q", bundle, t.baseRef()); err != nil {
+				return err
+			}
+		}
+		baseUp := newArchive()
+		if err := baseUp.tree("root/bin/axon", axon); err != nil {
+			return err
+		}
+		if err := baseUp.tree("root/glia/in.bundle", bundle); err != nil {
+			return err
+		}
+		for _, name := range c.Home {
+			if err := baseUp.tree("root/"+filepath.ToSlash(name), filepath.Join(userHome, name)); err != nil {
+				return err
+			}
+		}
+		globalSetup := setupIsGlobal(setupCommand)
+		baseLines := []string{
+			"set -e",
+			"chmod +x " + remoteAxon,
+			"rm -rf " + remoteCacheRepo,
+			"git init --bare -q " + remoteCacheRepo,
+			"git --git-dir=" + remoteCacheRepo + " fetch -q " + remoteDir + "/in.bundle " + quote(t.baseRef()+":refs/heads/glia-base"),
+			"rm -f " + remoteDir + "/in.bundle",
+		}
+		if setupCommand != "" && globalSetup {
+			baseLines = append(baseLines,
+				"{ "+setupCommand+"\n} >"+remoteDir+"/setup.log 2>&1 || { echo GLIA_SETUP_FAILED >&2; tail -n 15 "+remoteDir+"/setup.log >&2; exit 1; }",
+			)
+		}
+		if err := baseUp.sendAndExec(r, t.Sandbox, strings.Join(baseLines, "\n")); err != nil {
+			if setupCommand != "" && strings.Contains(err.Error(), "GLIA_SETUP_FAILED") {
+				return fmt.Errorf("setup failed, sandbox kept as task %s: %w", t.ID, err)
+			}
+			return err
+		}
+		if err := r.checkpointCreate(t.Sandbox, cpName); err == nil {
+			_ = saveCheckpoint(checkpointMeta{
+				Name:         cpName,
+				AxonSHA256:   bRes.sha,
+				HomeSHA256:   hRes.sha,
+				BaseCommit:   t.Base,
+				SetupCommand: setupCommand,
+				GlobalSetup:  globalSetup,
+			})
+		}
+
+		taskUp := newArchive()
+		for _, tree := range taskTrees {
+			if err := taskUp.tree(tree[0], tree[1]); err != nil {
+				return err
+			}
+		}
+		for name, data := range taskBytes {
+			if err := taskUp.bytes(name, data); err != nil {
+				return err
+			}
+		}
+		taskLines := []string{
+			"set -e",
+			`sed -i "s/__SOMA_HOST__/$SOMA_HOST/" /root/.axon/models.json`,
+			"git init -q " + quote(t.Repo),
+			"cd " + quote(t.Repo),
+			"git fetch -q " + remoteCacheRepo + " refs/heads/glia-base:refs/heads/" + quote(t.branch()),
+			"git checkout -q " + quote(t.branch()),
+			"git config user.name " + quote(userName),
+			"git config user.email " + quote(userEmail),
+			"mkdir -p " + quote(t.Dir),
+		}
+		if setupCommand != "" && !globalSetup {
+			taskLines = append(taskLines,
+				"cd "+quote(t.Repo)+" && { "+setupCommand+"\n} >"+remoteDir+"/setup.log 2>&1 || { echo GLIA_SETUP_FAILED >&2; tail -n 15 "+remoteDir+"/setup.log >&2; exit 1; }",
+			)
+		}
+		if err := taskUp.sendAndExec(r, t.Sandbox, strings.Join(taskLines, "\n")); err != nil {
+			if setupCommand != "" && strings.Contains(err.Error(), "GLIA_SETUP_FAILED") {
+				return fmt.Errorf("setup failed, sandbox kept as task %s: %w", t.ID, err)
+			}
+			return err
 		}
 	}
 
@@ -921,34 +1132,19 @@ func rpcCommand(args []string) error {
 		return err
 	}
 	r := railway{c}
-	state, err := remoteState(t, r)
-	if err != nil {
-		return err
-	}
-	switch {
-	case state == "BUSY":
-		return fmt.Errorf("axon is still working on the prompt; see glia status %s", t.ID)
-	case state != "":
-		return fmt.Errorf("axon is already open in the sandbox (glia attach %s)", t.ID)
-	}
-	model, err := remoteModel(t, r)
-	if err != nil {
-		return err
-	}
 	sid := remoteDir + "/sid"
-	axon := remoteAxon + " rpc"
-	if model != "" {
-		axon += " --model " + quote(model)
-	}
 	script := strings.Join([]string{
+		"if [ -s " + remoteDir + "/session ]; then echo " + quote(fmt.Sprintf("axon is already open in the sandbox (glia attach %s)", t.ID)) + " >&2; exit 1; fi",
+		"if [ -s " + remoteDir + "/prompt ] && [ ! -f " + remoteDir + "/exit ]; then echo " + quote(fmt.Sprintf("axon is still working on the prompt; see glia status %s", t.ID)) + " >&2; exit 1; fi",
+		`model=$(python3 -c ` + quote(remoteSelectModelScript) + ` /root/.axon ` + quote(remoteDir) + ` ` + quote(t.remoteCwd()) + `) || exit 1`,
 		"cd " + quote(t.remoteCwd()),
 		"[ -s " + sid + " ] || python3 -c 'import json;print(json.load(open(\"" + remoteDir + "/result.json\"))[\"session_id\"])' > " + sid + " 2>/dev/null || true",
 		"export AXON_REMOTE=" + quote(t.ID),
-		"if [ -s " + sid + " ]; then " + axon + ` --resume "$(cat ` + sid + `)"; elif [ -n "$(ls -A /root/.axon/sessions 2>/dev/null)" ]; then ` + axon + " --resume last; else " + axon + "; fi",
+		`if [ -s ` + sid + ` ]; then ` + remoteAxon + ` rpc --model "$model" --resume "$(cat ` + sid + `)"; elif [ -n "$(ls -A /root/.axon/sessions 2>/dev/null)" ]; then ` + remoteAxon + ` rpc --model "$model" --resume last; else ` + remoteAxon + ` rpc --model "$model"; fi`,
 		"status=$?",
 		dropboxUploadScript(t),
 		"exit $status",
-	}, "; ")
+	}, "\n")
 	cmd := exec.Command("railway", r.args([]string{"exec", "--id", t.Sandbox}, "--", script)...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	return cmd.Run()

@@ -133,6 +133,67 @@ func remoteModel(t task, r railway) (string, error) {
 	return chosen, err
 }
 
+// remoteSelectModelScript prints the chosen provider/model for axon inside the
+// sandbox, applying the same routing rules as sandboxModel. Used by rpcCommand
+// so it does not need a separate SSH round-trip to pick the model.
+const remoteSelectModelScript = `import glob, json, os, sys
+home, control, directory = sys.argv[1:]
+def read(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except FileNotFoundError:
+        return ""
+with open(os.path.join(home, "models.json")) as f:
+    providers = json.load(f).get("providers", {})
+soma_providers = {name: p.get("upstream", "") for name, p in providers.items() if p.get("api") == "soma"}
+def has_route(m):
+    if "/" not in m:
+        return False
+    prov, name = m.split("/", 1)
+    return bool(prov and name and str(soma_providers.get(prov, "")).strip())
+with open(os.path.join(home, "settings.json")) as f:
+    default = json.load(f).get("defaultModel", "")
+sid = read(os.path.join(control, "sid"))
+if not sid:
+    result = read(os.path.join(control, "result.json"))
+    if result:
+        sid = json.loads(result).get("session_id", "")
+folder = "--" + os.path.normpath(directory).lstrip("/").replace("/", "-") + "--"
+files = glob.glob(os.path.join(home, "sessions", folder, "*.jsonl"))
+resumed = ""
+found = False
+for path in sorted(files, key=os.path.getmtime, reverse=True):
+    with open(path) as f:
+        header = json.loads(next(f))
+        if (not sid and header.get("parent")) or (sid and header.get("id") != sid):
+            continue
+        found = True
+        for line in f:
+            try:
+                entry = json.loads(line)
+            except json.JSONDecodeError:
+                if not line.endswith("\n"):
+                    break
+                raise
+            if entry.get("kind") == "model_change" and entry.get("provider") and entry.get("model"):
+                resumed = entry["provider"] + "/" + entry["model"]
+    break
+if sid and not found:
+    sys.stderr.write("the sandbox session was not found\n")
+    sys.exit(1)
+requested = read(os.path.join(control, "model"))
+chosen = requested
+if not chosen and has_route(resumed):
+    chosen = resumed
+if not chosen:
+    chosen = default
+if not chosen or not has_route(chosen):
+    sys.stderr.write(f"model {chosen!r} has no Soma route\n")
+    sys.exit(1)
+print(chosen)
+`
+
 func remoteAsk(session, model string) string {
 	command := remoteAxon + " ask --json"
 	if session != "" {

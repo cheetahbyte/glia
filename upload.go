@@ -3,6 +3,7 @@ package main
 import (
 	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"io"
 	"io/fs"
@@ -12,16 +13,18 @@ import (
 	"time"
 )
 
-// archive collects everything a new sandbox needs into one upload. Names are
-// relative to the sandbox's root directory.
+// archive collects everything a new sandbox needs into one compressed upload.
+// Names are relative to the sandbox's root directory.
 type archive struct {
 	buf bytes.Buffer
+	gz  *gzip.Writer
 	w   *tar.Writer
 }
 
 func newArchive() *archive {
 	a := &archive{}
-	a.w = tar.NewWriter(&a.buf)
+	a.gz, _ = gzip.NewWriterLevel(&a.buf, gzip.BestSpeed)
+	a.w = tar.NewWriter(a.gz)
 	return a
 }
 
@@ -72,12 +75,26 @@ func (a *archive) tree(name, local string) error {
 	})
 }
 
-func (a *archive) send(r railway, id string) error {
+func (a *archive) bytesOut() ([]byte, error) {
 	if err := a.w.Close(); err != nil {
+		return nil, err
+	}
+	if err := a.gz.Close(); err != nil {
+		return nil, err
+	}
+	return a.buf.Bytes(), nil
+}
+
+func (a *archive) sendAndExec(r railway, id, afterScript string) error {
+	payload, err := a.bytesOut()
+	if err != nil {
 		return err
 	}
-	_, err := r.exec(id, &a.buf, "tar -C / -xf -")
-	return err
+	script := "tar -C / -xzf -"
+	if afterScript != "" {
+		script += "\n" + afterScript
+	}
+	return r.execRetryStartup(id, payload, script)
 }
 
 // Settings that change how axon looks and thinks, safe to carry to another
