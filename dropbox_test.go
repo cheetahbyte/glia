@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -26,14 +27,43 @@ func TestSomaEndpointAutoDiscover(t *testing.T) {
 	}
 }
 
+func TestDropboxUploadProtocolV2(t *testing.T) {
+	script := dropboxUploadScript(task{ID: "t1"})
+	if !strings.Contains(script, `req.add_header("Soma-Protocol", "2")`) {
+		t.Fatal("sandbox upload must send Soma-Protocol: 2")
+	}
+}
+
+func TestDeleteDropboxProtocolV2(t *testing.T) {
+	called := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		called = true
+		if r.Method != http.MethodDelete || r.URL.Path != "/v1/artifacts/t1" {
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+		}
+		if r.Header.Get("Authorization") != "Bearer secret" || r.Header.Get("Soma-Protocol") != "2" {
+			t.Error("cleanup must send bearer token and Soma-Protocol: 2")
+			w.WriteHeader(http.StatusUpgradeRequired)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	deleteFromDropbox(task{ID: "t1"}, config{SomaURL: srv.URL, SomaToken: "secret"})
+	if !called {
+		t.Fatal("cleanup did not contact soma")
+	}
+}
+
 func TestGetDropboxArtifactSHA256(t *testing.T) {
 	payload := []byte("bundle-bytes")
 	sum := sha256.Sum256(payload)
 	digest := hex.EncodeToString(sum[:])
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer secret" || r.Header.Get(somaProtocolHeader) != somaProtocolVersion {
-			w.WriteHeader(http.StatusUnauthorized)
+		if r.Header.Get("Authorization") != "Bearer secret" || r.Header.Get("Soma-Protocol") != "2" {
+			w.WriteHeader(http.StatusUpgradeRequired)
 			return
 		}
 		switch r.URL.Path {

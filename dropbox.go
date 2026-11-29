@@ -16,7 +16,7 @@ import (
 
 const (
 	somaProtocolHeader  = "Soma-Protocol"
-	somaProtocolVersion = "1"
+	somaProtocolVersion = "2"
 	somaArtifactSHA256  = "Soma-Artifact-SHA256"
 	dropboxBundleName   = "bundle"
 	dropboxSessionsName = "sessions.tar"
@@ -79,7 +79,7 @@ with open(path, "rb") as f:
     data = f.read()
 req = urllib.request.Request(f"http://{host}:7662/v1/artifacts/{tid}/{name}", data=data, method="PUT")
 req.add_header("Authorization", "Bearer " + tok)
-req.add_header("Soma-Protocol", "1")
+req.add_header("` + somaProtocolHeader + `", "` + somaProtocolVersion + `")
 try:
     urllib.request.urlopen(req, timeout=30).read()
 except Exception:
