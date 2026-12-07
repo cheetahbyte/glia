@@ -66,9 +66,53 @@ type brokerPendingCall struct {
 	onReply func(line json.RawMessage) bool
 }
 
+type brokerTransport interface {
+	ReadMessage() ([]byte, error)
+	WriteMessage(data []byte) error
+	SetWriteDeadline(t time.Time) error
+	Close() error
+}
+
+type ndjsonTransport struct {
+	conn net.Conn
+	sc   *bufio.Scanner
+}
+
+func newNDJSONTransport(conn net.Conn) *ndjsonTransport {
+	sc := bufio.NewScanner(conn)
+	sc.Buffer(make([]byte, 64*1024), brokerMaxFrameBytes)
+	return &ndjsonTransport{conn: conn, sc: sc}
+}
+
+func (t *ndjsonTransport) ReadMessage() ([]byte, error) {
+	if !t.sc.Scan() {
+		if err := t.sc.Err(); err != nil {
+			return nil, err
+		}
+		return nil, io.EOF
+	}
+	return bytes.Clone(t.sc.Bytes()), nil
+}
+
+func (t *ndjsonTransport) WriteMessage(data []byte) error {
+	buf := make([]byte, len(data)+1)
+	copy(buf, data)
+	buf[len(data)] = '\n'
+	_, err := t.conn.Write(buf)
+	return err
+}
+
+func (t *ndjsonTransport) SetWriteDeadline(dl time.Time) error {
+	return t.conn.SetWriteDeadline(dl)
+}
+
+func (t *ndjsonTransport) Close() error {
+	return t.conn.Close()
+}
+
 type brokerClientConn struct {
 	id         string
-	conn       net.Conn
+	transport  brokerTransport
 	sendCh     chan []byte
 	writerDone chan struct{}
 
@@ -77,10 +121,10 @@ type brokerClientConn struct {
 	inFlight map[int64]struct{}
 }
 
-func newBrokerClientConn(id string, conn net.Conn) *brokerClientConn {
+func newBrokerClientConn(id string, transport brokerTransport) *brokerClientConn {
 	cc := &brokerClientConn{
 		id:         id,
-		conn:       conn,
+		transport:  transport,
 		sendCh:     make(chan []byte, brokerSendQueueSize),
 		writerDone: make(chan struct{}),
 		inFlight:   make(map[int64]struct{}),
@@ -91,20 +135,16 @@ func newBrokerClientConn(id string, conn net.Conn) *brokerClientConn {
 
 func (cc *brokerClientConn) writeLoop() {
 	defer close(cc.writerDone)
-	defer func() { _ = cc.conn.Close() }()
+	defer func() { _ = cc.transport.Close() }()
 	for msg := range cc.sendCh {
-		if _, err := cc.conn.Write(msg); err != nil {
+		if err := cc.transport.WriteMessage(msg); err != nil {
 			return
 		}
 	}
 }
 
-func marshalRespLine(resp brokerResp) ([]byte, error) {
-	data, err := json.Marshal(resp)
-	if err != nil {
-		return nil, err
-	}
-	return append(data, '\n'), nil
+func marshalResp(resp brokerResp) ([]byte, error) {
+	return json.Marshal(resp)
 }
 
 func (cc *brokerClientConn) enqueue(data []byte) bool {
@@ -122,14 +162,14 @@ func (cc *brokerClientConn) enqueue(data []byte) bool {
 		cc.closing = true
 		close(cc.sendCh)
 		cc.mu.Unlock()
-		_ = cc.conn.Close()
+		_ = cc.transport.Close()
 		return false
 	}
 }
 
 func (cc *brokerClientConn) replyDirect(id int64, resp brokerResp) bool {
 	resp.ID = id
-	data, err := marshalRespLine(resp)
+	data, err := marshalResp(resp)
 	if err != nil {
 		return false
 	}
@@ -148,7 +188,7 @@ func (cc *brokerClientConn) addInFlight(id int64) bool {
 
 func (cc *brokerClientConn) replyInFlight(id int64, resp brokerResp) bool {
 	resp.ID = id
-	data, err := marshalRespLine(resp)
+	data, err := marshalResp(resp)
 	if err != nil {
 		cc.mu.Lock()
 		delete(cc.inFlight, id)
@@ -169,7 +209,7 @@ func (cc *brokerClientConn) replyInFlight(id int64, resp brokerResp) bool {
 		cc.closing = true
 		close(cc.sendCh)
 		cc.mu.Unlock()
-		_ = cc.conn.Close()
+		_ = cc.transport.Close()
 		return false
 	}
 }
@@ -192,7 +232,7 @@ func (cc *brokerClientConn) closeWithSandboxLost(msg string) {
 		return
 	}
 	for id := range cc.inFlight {
-		if data, err := marshalRespLine(brokerResp{
+		if data, err := marshalResp(brokerResp{
 			ID:    id,
 			Error: &brokerErr{Code: "sandbox_lost", Message: msg},
 		}); err == nil {
@@ -202,7 +242,7 @@ func (cc *brokerClientConn) closeWithSandboxLost(msg string) {
 	}
 	cc.closing = true
 	if len(frames) > 0 {
-		_ = cc.conn.SetWriteDeadline(time.Now().Add(brokerShutdownWait))
+		_ = cc.transport.SetWriteDeadline(time.Now().Add(brokerShutdownWait))
 		for _, data := range frames {
 			select {
 			case cc.sendCh <- data:
@@ -213,7 +253,7 @@ func (cc *brokerClientConn) closeWithSandboxLost(msg string) {
 	close(cc.sendCh)
 	cc.mu.Unlock()
 	if len(frames) == 0 {
-		_ = cc.conn.Close()
+		_ = cc.transport.Close()
 	}
 }
 
@@ -466,7 +506,7 @@ func (b *controlBroker) failBroker(msg string) {
 }
 
 func (b *controlBroker) broadcast(msg brokerResp) {
-	data, err := marshalRespLine(msg)
+	data, err := marshalResp(msg)
 	if err != nil {
 		return
 	}
@@ -476,7 +516,7 @@ func (b *controlBroker) broadcast(msg brokerResp) {
 }
 
 func (b *controlBroker) broadcastLocked(msg brokerResp) {
-	data, err := marshalRespLine(msg)
+	data, err := marshalResp(msg)
 	if err != nil {
 		return
 	}
@@ -534,16 +574,20 @@ func (b *controlBroker) Serve(ctx context.Context, ln net.Listener) error {
 }
 
 func (b *controlBroker) handleConn(conn net.Conn) {
+	b.handleStream(newNDJSONTransport(conn))
+}
+
+func (b *controlBroker) handleStream(tr brokerTransport) {
 	defer b.connWG.Done()
 
 	b.mu.Lock()
 	if b.closed {
 		b.mu.Unlock()
-		_ = conn.Close()
+		_ = tr.Close()
 		return
 	}
 	b.nextConnSeq++
-	cc := newBrokerClientConn(fmt.Sprintf("c%d", b.nextConnSeq), conn)
+	cc := newBrokerClientConn(fmt.Sprintf("c%d", b.nextConnSeq), tr)
 	b.conns[cc.id] = cc
 	b.mu.Unlock()
 
@@ -559,10 +603,12 @@ func (b *controlBroker) handleConn(conn net.Conn) {
 		cc.closeGracefully()
 	}()
 
-	sc := bufio.NewScanner(conn)
-	sc.Buffer(make([]byte, 64*1024), brokerMaxFrameBytes)
-	for sc.Scan() {
-		line := bytes.TrimSpace(sc.Bytes())
+	for {
+		raw, err := tr.ReadMessage()
+		if err != nil {
+			return
+		}
+		line := bytes.TrimSpace(raw)
 		if len(line) == 0 {
 			continue
 		}
@@ -829,11 +875,42 @@ func brokerServeCommand(args []string) error {
 	axonBin := fs.String("axon", "", "path to axon binary")
 	cwd := fs.String("cwd", "", "working directory for axon rpc")
 	helloFile := fs.String("hello-file", "", "path to JSON file with axon rpc hello params")
+	crumbleURL := fs.String("crumble-url", os.Getenv("CRUMBLE_RESCUE_URL"), "Crumble base URL for outbound control WebSocket tunnel")
+	controlToken := fs.String("control-token", os.Getenv("CRUMBLE_RESCUE_CONTROL_TOKEN"), "short-lived Crumble control token for outbound tunnel")
+	taskID := fs.String("task-id", os.Getenv("GLIA_TASK_ID"), "Glia task ID for outbound control tunnel")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if strings.TrimSpace(*sockPath) == "" {
 		return errors.New("socket path is required")
+	}
+
+	crumbleFlagSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "crumble-url" {
+			crumbleFlagSet = true
+		}
+	})
+	cURL := strings.TrimSpace(*crumbleURL)
+	cTok := strings.TrimSpace(*controlToken)
+	tID := strings.TrimSpace(*taskID)
+	wantTunnel := cTok != "" || crumbleFlagSet
+	if wantTunnel {
+		if cURL == "" {
+			return errors.New("crumble-url (or CRUMBLE_RESCUE_URL) is required when control-token is set")
+		}
+		if cTok == "" {
+			return errors.New("control-token (or CRUMBLE_RESCUE_CONTROL_TOKEN) is required when --crumble-url is set")
+		}
+		if tID == "" {
+			return errors.New("task-id (or GLIA_TASK_ID) is required for outbound control tunnel")
+		}
+		if _, err := brokerTunnelURL(cURL, tID); err != nil {
+			return err
+		}
+		if _, err := validateRescueToken(cTok); err != nil {
+			return err
+		}
 	}
 
 	resolvedAxon, err := resolveAxonBin(*axonBin)
@@ -862,6 +939,14 @@ func brokerServeCommand(args []string) error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	if wantTunnel {
+		if err := b.AttachTunnel(ctx, cURL, tID, cTok); err != nil {
+			_ = ln.Close()
+			b.Shutdown()
+			return err
+		}
+	}
 
 	return b.Serve(ctx, ln)
 }

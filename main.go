@@ -607,13 +607,17 @@ func launch(o launchOptions) error {
 
 	var rescueEnv map[string]string
 	if rescueCfg, err := loadRescueConfig(); err == nil {
-		uploadToken, _, err := registerRescueTask(t)
+		uploadToken, controlToken, err := registerRescueTask(t)
 		if err != nil {
 			step("rescue unavailable: %v", err)
 		} else if uploadToken != "" {
 			rescueEnv = map[string]string{
 				"CRUMBLE_RESCUE_URL":          rescueCfg.URL,
 				"CRUMBLE_RESCUE_UPLOAD_TOKEN": uploadToken,
+			}
+			if controlToken != "" {
+				rescueEnv["CRUMBLE_RESCUE_CONTROL_TOKEN"] = controlToken
+				rescueEnv["GLIA_TASK_ID"] = t.ID
 			}
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
