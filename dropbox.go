@@ -28,11 +28,22 @@ var (
 )
 
 // somaEndpoint returns the base URL and bearer token for the user's soma
-// server: explicit somaUrl/somaToken from ~/.glia/config.json, else the first
-// "soma" provider in ~/.axon/models.json.
+// server: explicit somaUrl/somaToken from ~/.glia/config.json, else
+// ~/.axon/connection.json, else the first "soma" provider in ~/.axon/models.json.
 func somaEndpoint(c config) (baseURL, token string, ok bool) {
 	if c.SomaURL != "" && c.SomaToken != "" {
 		return strings.TrimRight(c.SomaURL, "/"), resolveKey(c.SomaToken), true
+	}
+	if connData, err := os.ReadFile(filepath.Join(axonHome(), "connection.json")); err == nil {
+		var conn struct {
+			URL   string `json:"url"`
+			Token string `json:"token"`
+		}
+		if json.Unmarshal(connData, &conn) == nil && conn.URL != "" && conn.Token != "" {
+			if tok := resolveKey(conn.Token); tok != "" {
+				return strings.TrimRight(conn.URL, "/"), tok, true
+			}
+		}
 	}
 	data, err := os.ReadFile(filepath.Join(axonHome(), "models.json"))
 	if err != nil {
