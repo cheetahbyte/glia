@@ -480,6 +480,21 @@ func start(args []string) error {
 	return launch(o)
 }
 
+func writeConnectionScript(defaultModel string) string {
+	py := `import json, os, sys
+host, tok = os.environ.get("SOMA_HOST", ""), os.environ.get("SOMA_TOKEN", "")
+if host and tok:
+    data = {"url": f"http://{host}:7662", "token": tok}
+    if len(sys.argv) > 1 and sys.argv[1]:
+        data["defaultModel"] = sys.argv[1]
+    os.makedirs("/root/.axon", mode=0o700, exist_ok=True)
+    fd = os.open("/root/.axon/connection.json", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(data, f)
+`
+	return "python3 -c " + quote(py) + " " + quote(defaultModel)
+}
+
 func launch(o launchOptions) error {
 	name, model, session, continueLast, prompt := &o.name, &o.model, &o.session, &o.continueLast, o.prompt
 
@@ -792,6 +807,7 @@ func launch(o launchOptions) error {
 			"set -e",
 			"chmod +x " + remoteAxon,
 			`sed -i "s/__SOMA_HOST__/$SOMA_HOST/" /root/.axon/models.json`,
+			writeConnectionScript(chosenModel),
 			"git init -q " + quote(t.Repo),
 			"cd " + quote(t.Repo),
 		}
@@ -895,6 +911,7 @@ func launch(o launchOptions) error {
 		taskLines := []string{
 			"set -e",
 			`sed -i "s/__SOMA_HOST__/$SOMA_HOST/" /root/.axon/models.json`,
+			writeConnectionScript(chosenModel),
 			"git init -q " + quote(t.Repo),
 			"cd " + quote(t.Repo),
 			"git fetch -q " + remoteCacheRepo + " refs/heads/glia-base:refs/heads/" + quote(t.branch()),
