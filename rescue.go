@@ -28,14 +28,14 @@ type rescueConfig struct {
 
 type rescueTaskRequest struct {
 	GliaTaskID string `json:"gliaTaskId"`
-	Title      string `json:"title"`
+	Title      string `json:"title,omitempty"`
 	Repo       string `json:"repo"`
 	Branch     string `json:"branch"`
 	BaseRev    string `json:"baseRev"`
 	Cwd        string `json:"cwd"`
-	SessionID  string `json:"sessionId"`
-	Worktree   string `json:"worktree"`
-	SandboxID  string `json:"sandboxId"`
+	SessionID  string `json:"sessionId,omitempty"`
+	Worktree   string `json:"worktree,omitempty"`
+	SandboxID  string `json:"sandboxId,omitempty"`
 }
 
 type rescueTaskResponse struct {
