@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"net/http"
@@ -43,8 +44,10 @@ type rescueTaskResponse struct {
 	UploadToken  string `json:"uploadToken"`
 	ControlToken string `json:"controlToken"`
 	Driver       string `json:"driver"`
+	BotID        string `json:"botId,omitempty"`
 	ControlEpoch uint64 `json:"controlEpoch"`
 	Execution    string `json:"execution"`
+	TaskState    string `json:"taskState,omitempty"`
 	SaveState    string `json:"saveState"`
 }
 
@@ -217,9 +220,31 @@ func verifyRescueConnection(rawURL, token string) (string, error) {
 	return cleanURL, nil
 }
 
+const rescueUsage = "usage: glia rescue <connect <url> <token>|status|disconnect|watch|delegate|take-control>"
+
+func parseInterspersedFlags(fs *flag.FlagSet, args []string) ([]string, error) {
+	var positional []string
+	for len(args) > 0 {
+		if args[0] == "--" {
+			positional = append(positional, args[1:]...)
+			break
+		}
+		if !strings.HasPrefix(args[0], "-") || args[0] == "-" {
+			positional = append(positional, args[0])
+			args = args[1:]
+			continue
+		}
+		if err := fs.Parse(args); err != nil {
+			return nil, err
+		}
+		args = fs.Args()
+	}
+	return positional, nil
+}
+
 func rescueCommand(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: glia rescue <connect <url> <token>|status|disconnect>")
+		return errors.New(rescueUsage)
 	}
 	switch args[0] {
 	case "connect":
@@ -258,9 +283,373 @@ func rescueCommand(args []string) error {
 		}
 		fmt.Println("rescue: disconnected")
 		return nil
+	case "watch":
+		return rescueWatchCommand(args[1:], os.Stdout)
+	case "delegate":
+		return rescueDelegateCommand(args[1:], os.Stdout)
+	case "take-control":
+		return rescueTakeControlCommand(args[1:], os.Stdout)
 	default:
-		return errors.New("usage: glia rescue <connect <url> <token>|status|disconnect>")
+		return errors.New(rescueUsage)
 	}
+}
+
+func getRescueTask(rc rescueConfig, taskID string) (rescueTaskResponse, error) {
+	reqPath := "/v1/rescue/tasks/" + url.PathEscape(taskID)
+	req, err := newRescueRequest(http.MethodGet, rc.URL, reqPath, rc.Token, nil)
+	if err != nil {
+		return rescueTaskResponse{}, err
+	}
+	resp, err := rescueHTTPClient(15 * time.Second).Do(req)
+	if err != nil {
+		return rescueTaskResponse{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return rescueTaskResponse{}, fmt.Errorf("rescue task %s: HTTP %d: %s", taskID, resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	var out rescueTaskResponse
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&out); err != nil {
+		return rescueTaskResponse{}, fmt.Errorf("decode rescue task %s: %w", taskID, err)
+	}
+	return out, nil
+}
+
+func rescueWatchCommand(args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("rescue watch", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	sockPath := fs.String("socket", "", "direct control broker Unix socket path")
+	pos, err := parseInterspersedFlags(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) > 1 {
+		return errors.New("usage: glia rescue watch [<task-id>] [--socket <path>]")
+	}
+	taskID := ""
+	if len(pos) == 1 {
+		taskID = strings.TrimSpace(pos[0])
+	}
+
+	if sock := strings.TrimSpace(*sockPath); sock != "" {
+		client, err := dialBrokerSocket(sock)
+		if err != nil {
+			return err
+		}
+		defer client.close()
+
+		res, err := client.attachWatch()
+		if err != nil {
+			return fmt.Errorf("watch failed: %w", err)
+		}
+		var state struct {
+			Running   *bool  `json:"running"`
+			SessionID string `json:"session_id"`
+			Live      *struct {
+				RunningCalls []json.RawMessage `json:"running_calls"`
+			} `json:"live"`
+		}
+		_ = json.Unmarshal(res.State, &state)
+
+		if taskID != "" {
+			fmt.Fprintf(out, "task: %s\n", taskID)
+		}
+		fmt.Fprintf(out, "driver: %s\n", res.Driver)
+		fmt.Fprintf(out, "epoch: %d\n", res.Epoch)
+		running := false
+		if state.Running != nil {
+			running = *state.Running
+		}
+		fmt.Fprintf(out, "running: %t\n", running)
+		if state.SessionID != "" {
+			fmt.Fprintf(out, "session: %s\n", state.SessionID)
+		}
+		if state.Live != nil && len(state.Live.RunningCalls) > 0 {
+			fmt.Fprintf(out, "running_calls: %d\n", len(state.Live.RunningCalls))
+		}
+		return nil
+	}
+
+	if taskID == "" {
+		return errors.New("usage: glia rescue watch <task-id> [--socket <path>]")
+	}
+	rc, err := loadRescueConfig()
+	if errors.Is(err, os.ErrNotExist) {
+		return errors.New("rescue is not connected; run glia rescue connect <url> <token> or pass --socket <path>")
+	}
+	if err != nil {
+		return err
+	}
+	taskInfo, err := getRescueTask(rc, taskID)
+	if err != nil {
+		return err
+	}
+	displayID := taskInfo.GliaTaskID
+	if displayID == "" {
+		displayID = taskID
+	}
+	fmt.Fprintf(out, "task: %s\n", displayID)
+	fmt.Fprintf(out, "driver: %s\n", taskInfo.Driver)
+	fmt.Fprintf(out, "epoch: %d\n", taskInfo.ControlEpoch)
+	if taskInfo.Execution != "" {
+		fmt.Fprintf(out, "execution: %s\n", taskInfo.Execution)
+	}
+	if taskInfo.TaskState != "" {
+		fmt.Fprintf(out, "running: %t\n", taskInfo.TaskState == "active")
+		fmt.Fprintf(out, "state: %s\n", taskInfo.TaskState)
+	}
+	if taskInfo.SaveState != "" {
+		fmt.Fprintf(out, "save: %s\n", taskInfo.SaveState)
+	}
+	if taskInfo.BotID != "" {
+		fmt.Fprintf(out, "bot: %s\n", taskInfo.BotID)
+	}
+	return nil
+}
+
+func rescueDelegateCommand(args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("rescue delegate", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	botID := fs.String("bot", "", "bot ID to delegate control to")
+	sockPath := fs.String("socket", "", "direct control broker Unix socket path")
+	var expectedEpoch uint64
+	fs.Uint64Var(&expectedEpoch, "epoch", 0, "expected control epoch for CAS (auto-detected if omitted)")
+	pos, err := parseInterspersedFlags(fs, args)
+	if err != nil {
+		return err
+	}
+	epochSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "epoch" {
+			epochSet = true
+		}
+	})
+	if len(pos) > 1 {
+		return errors.New("usage: glia rescue delegate [<task-id>] --bot <bot-id> [--socket <path>] [--epoch <n>]")
+	}
+	bot := strings.TrimSpace(*botID)
+	if bot == "" {
+		return errors.New("rescue delegate requires --bot <bot-id>")
+	}
+	taskID := ""
+	if len(pos) == 1 {
+		taskID = strings.TrimSpace(pos[0])
+	}
+
+	if sock := strings.TrimSpace(*sockPath); sock != "" {
+		client, err := dialBrokerSocket(sock)
+		if err != nil {
+			return err
+		}
+		defer client.close()
+
+		epoch := expectedEpoch
+		if !epochSet {
+			cur, err := client.attachWatch()
+			if err != nil {
+				return fmt.Errorf("read current broker epoch: %w", err)
+			}
+			epoch = cur.Epoch
+		}
+		res, err := client.takeControl("bot", epoch)
+		if err != nil {
+			return fmt.Errorf("delegate failed: %w", err)
+		}
+		fmt.Fprintf(out, "delegated to bot %s (driver=%s epoch=%d)\n", bot, res.Driver, res.Epoch)
+		return nil
+	}
+
+	if taskID == "" {
+		return errors.New("usage: glia rescue delegate <task-id> --bot <bot-id> [--socket <path>]")
+	}
+	rc, err := loadRescueConfig()
+	if errors.Is(err, os.ErrNotExist) {
+		return errors.New("rescue is not connected; run glia rescue connect <url> <token> or pass --socket <path>")
+	}
+	if err != nil {
+		return err
+	}
+	targetID := taskID
+	epoch := expectedEpoch
+	if !epochSet {
+		taskInfo, err := getRescueTask(rc, taskID)
+		if err != nil {
+			return err
+		}
+		if taskInfo.ID != "" {
+			targetID = taskInfo.ID
+		}
+		epoch = taskInfo.ControlEpoch
+	}
+	payload, err := json.Marshal(struct {
+		BotID         string `json:"botId"`
+		ExpectedEpoch uint64 `json:"expectedEpoch"`
+	}{
+		BotID:         bot,
+		ExpectedEpoch: epoch,
+	})
+	if err != nil {
+		return err
+	}
+	reqPath := "/v1/rescue-tasks/" + url.PathEscape(targetID) + "/delegate"
+	req, err := newRescueRequest(http.MethodPost, rc.URL, reqPath, rc.Token, bytes.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := rescueHTTPClient(15 * time.Second).Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if err := checkRescueControlHTTPResponse("delegate", resp); err != nil {
+		return err
+	}
+	var res struct {
+		ID           string `json:"id"`
+		Driver       string `json:"driver"`
+		BotID        string `json:"botId"`
+		ControlEpoch uint64 `json:"controlEpoch"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&res); err != nil {
+		return fmt.Errorf("decode delegate response: %w", err)
+	}
+	if res.BotID == "" {
+		res.BotID = bot
+	}
+	if res.Driver == "" {
+		res.Driver = "bot"
+	}
+	fmt.Fprintf(out, "delegated to bot %s (driver=%s epoch=%d)\n", res.BotID, res.Driver, res.ControlEpoch)
+	return nil
+}
+
+func rescueTakeControlCommand(args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("rescue take-control", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	sockPath := fs.String("socket", "", "direct control broker Unix socket path")
+	var expectedEpoch uint64
+	fs.Uint64Var(&expectedEpoch, "epoch", 0, "expected control epoch for CAS (auto-detected if omitted)")
+	pos, err := parseInterspersedFlags(fs, args)
+	if err != nil {
+		return err
+	}
+	epochSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "epoch" {
+			epochSet = true
+		}
+	})
+	if len(pos) > 1 {
+		return errors.New("usage: glia rescue take-control [<task-id>] [--socket <path>] [--epoch <n>]")
+	}
+	taskID := ""
+	if len(pos) == 1 {
+		taskID = strings.TrimSpace(pos[0])
+	}
+
+	if sock := strings.TrimSpace(*sockPath); sock != "" {
+		client, err := dialBrokerSocket(sock)
+		if err != nil {
+			return err
+		}
+		defer client.close()
+
+		epoch := expectedEpoch
+		if !epochSet {
+			cur, err := client.attachWatch()
+			if err != nil {
+				return fmt.Errorf("read current broker epoch: %w", err)
+			}
+			epoch = cur.Epoch
+		}
+		res, err := client.takeControl("user", epoch)
+		if err != nil {
+			return fmt.Errorf("take-control failed: %w", err)
+		}
+		fmt.Fprintf(out, "control taken (driver=%s epoch=%d)\n", res.Driver, res.Epoch)
+		return nil
+	}
+
+	if taskID == "" {
+		return errors.New("usage: glia rescue take-control <task-id> [--socket <path>]")
+	}
+	rc, err := loadRescueConfig()
+	if errors.Is(err, os.ErrNotExist) {
+		return errors.New("rescue is not connected; run glia rescue connect <url> <token> or pass --socket <path>")
+	}
+	if err != nil {
+		return err
+	}
+	targetID := taskID
+	epoch := expectedEpoch
+	if !epochSet {
+		taskInfo, err := getRescueTask(rc, taskID)
+		if err != nil {
+			return err
+		}
+		if taskInfo.ID != "" {
+			targetID = taskInfo.ID
+		}
+		epoch = taskInfo.ControlEpoch
+	}
+	payload, err := json.Marshal(struct {
+		ExpectedEpoch uint64 `json:"expectedEpoch"`
+	}{
+		ExpectedEpoch: epoch,
+	})
+	if err != nil {
+		return err
+	}
+	reqPath := "/v1/rescue-tasks/" + url.PathEscape(targetID) + "/take-control"
+	req, err := newRescueRequest(http.MethodPost, rc.URL, reqPath, rc.Token, bytes.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := rescueHTTPClient(15 * time.Second).Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if err := checkRescueControlHTTPResponse("take-control", resp); err != nil {
+		return err
+	}
+	var res struct {
+		ID           string `json:"id"`
+		Driver       string `json:"driver"`
+		ControlEpoch uint64 `json:"controlEpoch"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&res); err != nil {
+		return fmt.Errorf("decode take-control response: %w", err)
+	}
+	if res.Driver == "" {
+		res.Driver = "user"
+	}
+	fmt.Fprintf(out, "control taken (driver=%s epoch=%d)\n", res.Driver, res.ControlEpoch)
+	return nil
+}
+
+func checkRescueControlHTTPResponse(verb string, resp *http.Response) error {
+	if resp.StatusCode == http.StatusOK {
+		return nil
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+	if resp.StatusCode == http.StatusConflict {
+		var conflict struct {
+			Error        string `json:"error"`
+			Driver       string `json:"driver"`
+			ControlEpoch uint64 `json:"controlEpoch"`
+		}
+		if json.Unmarshal(body, &conflict) == nil && conflict.Error != "" {
+			return fmt.Errorf("%s failed: %s (driver=%s epoch=%d)", verb, conflict.Error, conflict.Driver, conflict.ControlEpoch)
+		}
+	}
+	if resp.StatusCode == http.StatusServiceUnavailable {
+		return fmt.Errorf("%s failed: sandbox_lost", verb)
+	}
+	return fmt.Errorf("%s failed: HTTP %d: %s", verb, resp.StatusCode, strings.TrimSpace(string(body)))
 }
 
 func rescueTaskTitle(t task) string {

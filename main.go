@@ -33,7 +33,7 @@ commands:
   status [id]          Show what the task is doing and what it changed.
   watch [id]           Follow a task that works on a prompt until it finishes.
   attach [id]          Open axon in the sandbox; detaching leaves it running.
-  rpc [id]             Run axon rpc in the sandbox over stdio (for axon attach).
+  rpc [--broker] [id]  Run axon rpc in the sandbox over stdio (for axon attach).
   preview [id] [port]  Forward sandbox ports to this machine.
   fetch [id]           Bring the work back as branch glia/<id>, and the axon
                        session with it. Checks out nothing.
@@ -45,8 +45,8 @@ commands:
                        sandbox, or return to the sandbox that already has it.
   back [id|name]       Apply the work, or create the named local worktree,
                        destroy the sandbox, and open axon on the session.
-  rescue <connect <url> <token>|status|disconnect>
-                       Manage the Crumble Rescue connection for durable task saves.
+  rescue <connect <url> <token>|status|disconnect|watch|delegate|take-control>
+                       Manage Crumble Rescue connection and live task control.
   broker <serve|connect> [flags]
                        Run or connect to the live control broker over a Unix socket.
   update               Install the latest commit of the default branch.
@@ -1142,27 +1142,25 @@ func attach(args []string) error {
 }
 
 // rpcCommand runs axon rpc inside the sandbox over raw stdio, for clients
-// such as `axon attach -- glia rpc [id]`.
+// such as `axon attach -- glia rpc [id]`. With --broker (or when
+// /root/glia/control.sock already exists in the sandbox), it attaches to the
+// live control broker instead of starting a separate axon rpc process.
 func rpcCommand(args []string) error {
-	t, c, err := taskAndConfig(args)
+	fs := flag.NewFlagSet("rpc", flag.ContinueOnError)
+	useBroker := fs.Bool("broker", false, "attach to or start the live control broker in the sandbox")
+	pos, err := parseInterspersedFlags(fs, args)
+	if err != nil {
+		return err
+	}
+	t, c, err := taskAndConfig(pos)
 	if err != nil {
 		return err
 	}
 	r := railway{c}
-	sid := remoteDir + "/sid"
-	script := strings.Join([]string{
-		"if [ -s " + remoteDir + "/session ]; then echo " + quote(fmt.Sprintf("axon is already open in the sandbox (glia attach %s)", t.ID)) + " >&2; exit 1; fi",
-		"if [ -s " + remoteDir + "/prompt ] && [ ! -f " + remoteDir + "/exit ]; then echo " + quote(fmt.Sprintf("axon is still working on the prompt; see glia status %s", t.ID)) + " >&2; exit 1; fi",
-		`model=$(python3 -c ` + quote(remoteSelectModelScript) + ` /root/.axon ` + quote(remoteDir) + ` ` + quote(t.remoteCwd()) + `) || exit 1`,
-		"cd " + quote(t.remoteCwd()),
-		"[ -s " + sid + " ] || python3 -c 'import json;print(json.load(open(\"" + remoteDir + "/result.json\"))[\"session_id\"])' > " + sid + " 2>/dev/null || true",
-		"export AXON_REMOTE=" + quote(t.ID),
-		`if [ -s ` + sid + ` ]; then ` + remoteAxon + ` rpc --model "$model" --resume "$(cat ` + sid + `)"; elif [ -n "$(ls -A /root/.axon/sessions 2>/dev/null)" ]; then ` + remoteAxon + ` rpc --model "$model" --resume last; else ` + remoteAxon + ` rpc --model "$model"; fi`,
-		"status=$?",
-		dropboxUploadScript(t),
-		"{\n" + rescueUploadScript(t) + "\n} >/dev/null 2>&1 || true",
-		"exit $status",
-	}, "\n")
+	script := directRpcScript(t)
+	if *useBroker {
+		script = brokerRpcScript(t)
+	}
 	cmd := exec.Command("railway", r.args([]string{"exec", "--id", t.Sandbox}, "--", script)...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	return cmd.Run()

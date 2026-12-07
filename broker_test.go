@@ -1075,3 +1075,92 @@ func TestBrokerCommandUsageErrors(t *testing.T) {
 		t.Fatal("expected error for empty socket path in brokerConnect")
 	}
 }
+
+func TestBrokerRpcScriptGeneration(t *testing.T) {
+	tk := task{
+		ID:   "task-broker-rpc-1",
+		Repo: "/root/repo",
+		Dir:  "/root/repo",
+		Base: "deadbeef",
+	}
+
+	script := brokerRpcScript(tk)
+	// Must be valid POSIX sh syntax.
+	checkCmd := exec.Command("sh", "-n")
+	checkCmd.Stdin = strings.NewReader(script)
+	if out, err := checkCmd.CombinedOutput(); err != nil {
+		t.Fatalf("brokerRpcScript has invalid shell syntax: %v\n%s\n%s", err, out, script)
+	}
+
+	// Must attach to an existing /root/glia/control.sock BEFORE any broker serve or axon invocation.
+	attachIdx := strings.Index(script, `if [ -S "$sock" ]; then exec "$glia_bin" broker connect --socket "$sock"; fi`)
+	serveIdx := strings.Index(script, "broker serve --socket")
+	if attachIdx < 0 {
+		t.Fatalf("brokerRpcScript missing existing-socket attach guard:\n%s", script)
+	}
+	if serveIdx < 0 {
+		t.Fatalf("brokerRpcScript missing detached broker serve startup:\n%s", script)
+	}
+	if attachIdx > serveIdx {
+		t.Fatalf("brokerRpcScript must attach to existing socket before starting broker serve (attach=%d serve=%d)", attachIdx, serveIdx)
+	}
+
+	for _, want := range []string{
+		"sock='/root/glia/control.sock'",
+		"--crumble-url \"$CRUMBLE_RESCUE_URL\"",
+		"--control-token \"$CRUMBLE_RESCUE_CONTROL_TOKEN\"",
+		"--task-id \"${GLIA_TASK_ID:-task-broker-rpc-1}\"",
+		`nohup "$glia_bin" "$@"`,
+	} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("brokerRpcScript missing %q:\n%s", want, script)
+		}
+	}
+
+	// Default directRpcScript must also auto-attach if /root/glia/control.sock exists,
+	// while keeping direct `axon rpc` intact otherwise.
+	direct := directRpcScript(tk)
+	directCheck := exec.Command("sh", "-n")
+	directCheck.Stdin = strings.NewReader(direct)
+	if out, err := directCheck.CombinedOutput(); err != nil {
+		t.Fatalf("directRpcScript has invalid shell syntax: %v\n%s\n%s", err, out, direct)
+	}
+	directAttachIdx := strings.Index(direct, "if [ -S '/root/glia/control.sock' ]; then")
+	directAxonIdx := strings.Index(direct, remoteAxon+" rpc")
+	if directAttachIdx < 0 || directAxonIdx < 0 || directAttachIdx > directAxonIdx {
+		t.Fatalf("directRpcScript must check control.sock before direct axon rpc:\n%s", direct)
+	}
+
+	// Behavioral check: when control.sock already exists, brokerRpcScript invokes
+	// `broker connect` and never starts `broker serve` or `axon`.
+	sock := tempBrokerSocket(t)
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatalf("listen %s: %v", sock, err)
+	}
+	defer ln.Close()
+
+	tmpBin := t.TempDir()
+	logFile := filepath.Join(tmpBin, "invocations.log")
+	fakeGlia := filepath.Join(tmpBin, "glia")
+	fakeGliaBody := "#!/bin/sh\necho \"$*\" >> " + quote(logFile) + "\nexit 0\n"
+	if err := os.WriteFile(fakeGlia, []byte(fakeGliaBody), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	rewritten := strings.ReplaceAll(script, defaultBrokerSocket, sock)
+	rewritten = strings.ReplaceAll(rewritten, remoteGlia, fakeGlia)
+	runCmd := exec.Command("sh", "-c", rewritten)
+	if out, err := runCmd.CombinedOutput(); err != nil {
+		t.Fatalf("brokerRpcScript existing-socket execution failed: %v\n%s", err, out)
+	}
+	loggedBytes, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatalf("read invocation log: %v", err)
+	}
+	logged := strings.TrimSpace(string(loggedBytes))
+	wantLog := "broker connect --socket " + sock
+	if logged != wantLog {
+		t.Fatalf("existing-socket script invoked %q, want %q", logged, wantLog)
+	}
+}

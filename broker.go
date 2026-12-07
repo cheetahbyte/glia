@@ -22,6 +22,7 @@ import (
 
 const (
 	defaultBrokerSocket = remoteDir + "/control.sock"
+	remoteGlia          = "/root/bin/glia"
 	brokerMaxFrameBytes = 64 << 20
 	brokerSendQueueSize = 512
 	brokerShutdownWait  = 2 * time.Second
@@ -1106,4 +1107,176 @@ func listenBrokerSocket(socketPath string) (net.Listener, error) {
 		return nil, err
 	}
 	return ln, nil
+}
+
+// brokerRpcScript builds the sandbox shell script for broker-backed `glia rpc`.
+// If /root/glia/control.sock already exists, it attaches directly via
+// `glia broker connect` without restarting `axon rpc`. Otherwise it starts
+// `glia broker serve` detached (forwarding Crumble tunnel env vars when present)
+// and then attaches to the socket.
+func brokerRpcScript(t task) string {
+	sid := remoteDir + "/sid"
+	sock := defaultBrokerSocket
+	brokerLog := remoteDir + "/broker.log"
+	return strings.Join([]string{
+		"sock=" + quote(sock),
+		"glia_bin=" + quote(remoteGlia),
+		`if [ ! -x "$glia_bin" ]; then glia_bin="$(command -v glia 2>/dev/null || true)"; fi`,
+		`if [ -z "$glia_bin" ]; then echo 'glia binary not found in sandbox' >&2; exit 1; fi`,
+		`if [ -S "$sock" ]; then exec "$glia_bin" broker connect --socket "$sock"; fi`,
+		"if [ -s " + remoteDir + "/session ]; then echo " + quote(fmt.Sprintf("axon is already open in the sandbox (glia attach %s)", t.ID)) + " >&2; exit 1; fi",
+		"if [ -s " + remoteDir + "/prompt ] && [ ! -f " + remoteDir + "/exit ]; then echo " + quote(fmt.Sprintf("axon is still working on the prompt; see glia status %s", t.ID)) + " >&2; exit 1; fi",
+		`model=$(python3 -c ` + quote(remoteSelectModelScript) + ` /root/.axon ` + quote(remoteDir) + ` ` + quote(t.remoteCwd()) + `) || exit 1`,
+		"cd " + quote(t.remoteCwd()),
+		"[ -s " + sid + " ] || python3 -c 'import json;print(json.load(open(\"" + remoteDir + "/result.json\"))[\"session_id\"])' > " + sid + " 2>/dev/null || true",
+		"export AXON_REMOTE=" + quote(t.ID),
+		`set -- broker serve --socket "$sock" --axon ` + quote(remoteAxon) + ` --cwd ` + quote(t.remoteCwd()),
+		`if [ -n "${CRUMBLE_RESCUE_URL:-}" ] && [ -n "${CRUMBLE_RESCUE_CONTROL_TOKEN:-}" ]; then set -- "$@" --crumble-url "$CRUMBLE_RESCUE_URL" --control-token "$CRUMBLE_RESCUE_CONTROL_TOKEN" --task-id "${GLIA_TASK_ID:-` + t.ID + `}"; fi`,
+		`set -- "$@" -- --model "$model"`,
+		`if [ -s ` + sid + ` ]; then set -- "$@" --resume "$(cat ` + sid + `)"; elif [ -n "$(ls -A /root/.axon/sessions 2>/dev/null)" ]; then set -- "$@" --resume last; fi`,
+		`nohup "$glia_bin" "$@" </dev/null >` + quote(brokerLog) + ` 2>&1 &`,
+		`broker_pid=$!`,
+		`i=0`,
+		`while [ ! -S "$sock" ]; do`,
+		`  if ! kill -0 "$broker_pid" 2>/dev/null; then cat ` + quote(brokerLog) + ` >&2 2>/dev/null || true; exit 1; fi`,
+		`  i=$((i + 1))`,
+		`  if [ "$i" -ge 100 ]; then echo "timed out waiting for broker socket $sock" >&2; exit 1; fi`,
+		`  sleep 0.05`,
+		`done`,
+		`exec "$glia_bin" broker connect --socket "$sock"`,
+	}, "\n")
+}
+
+// directRpcScript builds the default sandbox shell script for `glia rpc [id]`.
+// If /root/glia/control.sock already exists, it auto-attaches via
+// `glia broker connect` without restarting `axon rpc`; otherwise it runs
+// `axon rpc` directly over stdio.
+func directRpcScript(t task) string {
+	sid := remoteDir + "/sid"
+	sock := defaultBrokerSocket
+	return strings.Join([]string{
+		"if [ -S " + quote(sock) + " ]; then",
+		"  glia_bin=" + quote(remoteGlia),
+		`  if [ ! -x "$glia_bin" ]; then glia_bin="$(command -v glia 2>/dev/null || true)"; fi`,
+		`  if [ -n "$glia_bin" ]; then exec "$glia_bin" broker connect --socket ` + quote(sock) + `; fi`,
+		"fi",
+		"if [ -s " + remoteDir + "/session ]; then echo " + quote(fmt.Sprintf("axon is already open in the sandbox (glia attach %s)", t.ID)) + " >&2; exit 1; fi",
+		"if [ -s " + remoteDir + "/prompt ] && [ ! -f " + remoteDir + "/exit ]; then echo " + quote(fmt.Sprintf("axon is still working on the prompt; see glia status %s", t.ID)) + " >&2; exit 1; fi",
+		`model=$(python3 -c ` + quote(remoteSelectModelScript) + ` /root/.axon ` + quote(remoteDir) + ` ` + quote(t.remoteCwd()) + `) || exit 1`,
+		"cd " + quote(t.remoteCwd()),
+		"[ -s " + sid + " ] || python3 -c 'import json;print(json.load(open(\"" + remoteDir + "/result.json\"))[\"session_id\"])' > " + sid + " 2>/dev/null || true",
+		"export AXON_REMOTE=" + quote(t.ID),
+		`if [ -s ` + sid + ` ]; then ` + remoteAxon + ` rpc --model "$model" --resume "$(cat ` + sid + `)"; elif [ -n "$(ls -A /root/.axon/sessions 2>/dev/null)" ]; then ` + remoteAxon + ` rpc --model "$model" --resume last; else ` + remoteAxon + ` rpc --model "$model"; fi`,
+		"status=$?",
+		dropboxUploadScript(t),
+		"{\n" + rescueUploadScript(t) + "\n} >/dev/null 2>&1 || true",
+		"exit $status",
+	}, "\n")
+}
+
+// brokerSocketClient performs synchronous request/reply calls against a local
+// controlBroker Unix socket without background goroutines or polling.
+type brokerSocketClient struct {
+	conn   net.Conn
+	sc     *bufio.Scanner
+	nextID int64
+}
+
+func dialBrokerSocket(socketPath string) (*brokerSocketClient, error) {
+	if strings.TrimSpace(socketPath) == "" {
+		return nil, errors.New("socket path is required")
+	}
+	conn, err := net.DialTimeout("unix", socketPath, 5*time.Second)
+	if err != nil {
+		return nil, fmt.Errorf("connect broker socket %s: %w", socketPath, err)
+	}
+	sc := bufio.NewScanner(conn)
+	sc.Buffer(make([]byte, 64*1024), brokerMaxFrameBytes)
+	return &brokerSocketClient{conn: conn, sc: sc}, nil
+}
+
+func (c *brokerSocketClient) close() {
+	if c != nil && c.conn != nil {
+		_ = c.conn.Close()
+	}
+}
+
+func (c *brokerSocketClient) call(req brokerReq) (brokerResp, error) {
+	c.nextID++
+	req.ID = c.nextID
+	if err := c.conn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		return brokerResp{}, err
+	}
+	data, err := json.Marshal(req)
+	if err != nil {
+		return brokerResp{}, err
+	}
+	if _, err := c.conn.Write(append(data, '\n')); err != nil {
+		return brokerResp{}, fmt.Errorf("write broker request %s: %w", req.Method, err)
+	}
+	for c.sc.Scan() {
+		line := bytes.TrimSpace(c.sc.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		var resp brokerResp
+		if err := json.Unmarshal(line, &resp); err != nil {
+			continue
+		}
+		if resp.ID == req.ID {
+			return resp, nil
+		}
+	}
+	if err := c.sc.Err(); err != nil {
+		return brokerResp{}, fmt.Errorf("read broker response %s: %w", req.Method, err)
+	}
+	return brokerResp{}, fmt.Errorf("sandbox_lost: broker closed while waiting for %s", req.Method)
+}
+
+type brokerAttachResult struct {
+	Driver string          `json:"driver"`
+	Epoch  uint64          `json:"epoch"`
+	State  json.RawMessage `json:"state"`
+}
+
+func (c *brokerSocketClient) attachWatch() (brokerAttachResult, error) {
+	resp, err := c.call(brokerReq{Method: "attach", Role: "watch"})
+	if err != nil {
+		return brokerAttachResult{}, err
+	}
+	if resp.Error != nil {
+		return brokerAttachResult{}, fmt.Errorf("%s: %s", resp.Error.Code, resp.Error.Message)
+	}
+	var res brokerAttachResult
+	if err := json.Unmarshal(resp.Result, &res); err != nil {
+		return brokerAttachResult{}, fmt.Errorf("decode broker attach response: %w", err)
+	}
+	return res, nil
+}
+
+type brokerControlResult struct {
+	Driver string `json:"driver"`
+	Epoch  uint64 `json:"epoch"`
+}
+
+func (c *brokerSocketClient) takeControl(driver string, expectedEpoch uint64) (brokerControlResult, error) {
+	resp, err := c.call(brokerReq{
+		Method:        "take_control",
+		Driver:        driver,
+		ExpectedEpoch: expectedEpoch,
+	})
+	if err != nil {
+		return brokerControlResult{}, err
+	}
+	if resp.Error != nil {
+		if resp.Error.Driver != "" || resp.Error.Epoch != 0 {
+			return brokerControlResult{}, fmt.Errorf("%s: %s (driver=%s epoch=%d)", resp.Error.Code, resp.Error.Message, resp.Error.Driver, resp.Error.Epoch)
+		}
+		return brokerControlResult{}, fmt.Errorf("%s: %s", resp.Error.Code, resp.Error.Message)
+	}
+	var res brokerControlResult
+	if err := json.Unmarshal(resp.Result, &res); err != nil {
+		return brokerControlResult{}, fmt.Errorf("decode broker take_control response: %w", err)
+	}
+	return res, nil
 }

@@ -3,6 +3,7 @@ package main
 import (
 	"archive/tar"
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -1055,5 +1056,238 @@ func TestRescueSessionOnlyWithoutFileChanges(t *testing.T) {
 	gotBundle, err := fetchFromDropbox(&restoreTask, config{})
 	if err != nil || gotBundle || restoreTask.Session != sessionID {
 		t.Fatalf("session-only restore = (%v, %v, session=%q)", gotBundle, err, restoreTask.Session)
+	}
+}
+
+func TestRescueLiveControlSocketSubcommands(t *testing.T) {
+	stateFile := filepath.Join(t.TempDir(), "state")
+	fakeAxon := fakeAxonLauncher(t, stateFile)
+
+	broker, err := startControlBroker(fakeAxon, "", nil)
+	if err != nil {
+		t.Fatalf("startControlBroker: %v", err)
+	}
+	defer broker.Shutdown()
+
+	sock := tempBrokerSocket(t)
+	ln, err := listenBrokerSocket(sock)
+	if err != nil {
+		t.Fatalf("listenBrokerSocket: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = broker.Serve(ctx, ln) }()
+
+	// 1. Watch is read-only and reports initial driver, epoch, and running state.
+	var watchOut bytes.Buffer
+	if err := rescueWatchCommand([]string{"--socket", sock}, &watchOut); err != nil {
+		t.Fatalf("rescueWatchCommand: %v", err)
+	}
+	for _, want := range []string{"driver: user", "epoch: 1", "running: false", "session: fake-sess-1"} {
+		if !strings.Contains(watchOut.String(), want) {
+			t.Fatalf("watch output missing %q:\n%s", want, watchOut.String())
+		}
+	}
+
+	// Second watch proves watch changed nothing.
+	var watchOut2 bytes.Buffer
+	if err := rescueWatchCommand([]string{"task-1", "--socket", sock}, &watchOut2); err != nil {
+		t.Fatalf("second rescueWatchCommand: %v", err)
+	}
+	if !strings.Contains(watchOut2.String(), "task: task-1") || !strings.Contains(watchOut2.String(), "driver: user") || !strings.Contains(watchOut2.String(), "epoch: 1") {
+		t.Fatalf("unexpected second watch output:\n%s", watchOut2.String())
+	}
+
+	// 2. Delegate requires --bot.
+	if err := rescueDelegateCommand([]string{"--socket", sock}, &bytes.Buffer{}); err == nil {
+		t.Fatal("expected error when --bot is omitted")
+	}
+
+	// 3. Delegate transfers control to bot (epoch 1 -> 2).
+	var delOut bytes.Buffer
+	if err := rescueDelegateCommand([]string{"task-1", "--bot", "bot-alpha", "--socket", sock}, &delOut); err != nil {
+		t.Fatalf("rescueDelegateCommand: %v", err)
+	}
+	if !strings.Contains(delOut.String(), "delegated to bot bot-alpha (driver=bot epoch=2)") {
+		t.Fatalf("unexpected delegate output:\n%s", delOut.String())
+	}
+
+	// Stale epoch CAS fails with epoch_conflict.
+	if err := rescueDelegateCommand([]string{"--socket", sock, "--bot", "bot-beta", "--epoch", "1"}, &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "epoch_conflict") {
+		t.Fatalf("expected epoch_conflict for stale delegate epoch, got: %v", err)
+	}
+
+	// Watch confirms bot is now driver at epoch 2.
+	var watchBot bytes.Buffer
+	if err := rescueWatchCommand([]string{"--socket", sock}, &watchBot); err != nil {
+		t.Fatalf("watch after delegate: %v", err)
+	}
+	if !strings.Contains(watchBot.String(), "driver: bot") || !strings.Contains(watchBot.String(), "epoch: 2") {
+		t.Fatalf("expected driver=bot epoch=2, got:\n%s", watchBot.String())
+	}
+
+	// 4. Take-control transfers control back to user (epoch 2 -> 3).
+	var tcOut bytes.Buffer
+	if err := rescueTakeControlCommand([]string{"task-1", "--socket", sock}, &tcOut); err != nil {
+		t.Fatalf("rescueTakeControlCommand: %v", err)
+	}
+	if !strings.Contains(tcOut.String(), "control taken (driver=user epoch=3)") {
+		t.Fatalf("unexpected take-control output:\n%s", tcOut.String())
+	}
+
+	// Stale epoch CAS on take-control fails with epoch_conflict.
+	if err := rescueTakeControlCommand([]string{"--socket", sock, "--epoch", "2"}, &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "epoch_conflict") {
+		t.Fatalf("expected epoch_conflict for stale take-control epoch, got: %v", err)
+	}
+
+	// 5. End-to-end CLI binary test for `glia rescue watch|delegate|take-control --socket`.
+	gliaBin := filepath.Join(t.TempDir(), "glia")
+	build := exec.Command("go", "build", "-o", gliaBin, ".")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build glia: %v\n%s", err, out)
+	}
+
+	cliWatch, err := exec.Command(gliaBin, "rescue", "watch", "--socket", sock).CombinedOutput()
+	if err != nil {
+		t.Fatalf("glia rescue watch --socket failed: %v\n%s", err, cliWatch)
+	}
+	if !strings.Contains(string(cliWatch), "driver: user") || !strings.Contains(string(cliWatch), "epoch: 3") {
+		t.Fatalf("unexpected CLI watch output:\n%s", cliWatch)
+	}
+
+	cliDel, err := exec.Command(gliaBin, "rescue", "delegate", "task-1", "--bot", "bot-cli", "--socket", sock).CombinedOutput()
+	if err != nil {
+		t.Fatalf("glia rescue delegate --socket failed: %v\n%s", err, cliDel)
+	}
+	if !strings.Contains(string(cliDel), "delegated to bot bot-cli (driver=bot epoch=4)") {
+		t.Fatalf("unexpected CLI delegate output:\n%s", cliDel)
+	}
+
+	cliTC, err := exec.Command(gliaBin, "rescue", "take-control", "task-1", "--socket", sock).CombinedOutput()
+	if err != nil {
+		t.Fatalf("glia rescue take-control --socket failed: %v\n%s", err, cliTC)
+	}
+	if !strings.Contains(string(cliTC), "control taken (driver=user epoch=5)") {
+		t.Fatalf("unexpected CLI take-control output:\n%s", cliTC)
+	}
+}
+
+func TestRescueLiveControlCrumbleAPI(t *testing.T) {
+	t.Setenv("GLIA_HOME", t.TempDir())
+
+	const token = "acct_1.connsecret"
+	var mu sync.Mutex
+	driver := "user"
+	botID := ""
+	var epoch uint64 = 1
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+token {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/rescue/connection":
+			_, _ = w.Write([]byte(`{"status":"active"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/rescue/tasks/task-api-1":
+			_ = json.NewEncoder(w).Encode(rescueTaskResponse{
+				ID:           "rtask_99",
+				GliaTaskID:   "task-api-1",
+				Driver:       driver,
+				BotID:        botID,
+				ControlEpoch: epoch,
+				Execution:    "glia",
+				TaskState:    "active",
+				SaveState:    "none",
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/rescue-tasks/rtask_99/delegate":
+			var body struct {
+				BotID         string `json:"botId"`
+				ExpectedEpoch uint64 `json:"expectedEpoch"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if body.ExpectedEpoch != epoch {
+				w.WriteHeader(http.StatusConflict)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"error":        "epoch_conflict",
+					"driver":       driver,
+					"controlEpoch": epoch,
+				})
+				return
+			}
+			epoch++
+			driver = "bot"
+			botID = body.BotID
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":           "rtask_99",
+				"driver":       driver,
+				"botId":        botID,
+				"controlEpoch": epoch,
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/rescue-tasks/rtask_99/take-control":
+			var body struct {
+				ExpectedEpoch uint64 `json:"expectedEpoch"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if body.ExpectedEpoch != epoch {
+				w.WriteHeader(http.StatusConflict)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"error":        "epoch_conflict",
+					"driver":       driver,
+					"controlEpoch": epoch,
+				})
+				return
+			}
+			epoch++
+			driver = "user"
+			botID = ""
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":           "rtask_99",
+				"driver":       driver,
+				"controlEpoch": epoch,
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	if err := rescueCommand([]string{"connect", srv.URL, token}); err != nil {
+		t.Fatalf("rescue connect: %v", err)
+	}
+
+	var watchOut bytes.Buffer
+	if err := rescueWatchCommand([]string{"task-api-1"}, &watchOut); err != nil {
+		t.Fatalf("rescueWatchCommand API: %v", err)
+	}
+	for _, want := range []string{"task: task-api-1", "driver: user", "epoch: 1", "execution: glia", "running: true"} {
+		if !strings.Contains(watchOut.String(), want) {
+			t.Fatalf("API watch output missing %q:\n%s", want, watchOut.String())
+		}
+	}
+
+	var delOut bytes.Buffer
+	if err := rescueDelegateCommand([]string{"task-api-1", "--bot", "bot-9"}, &delOut); err != nil {
+		t.Fatalf("rescueDelegateCommand API: %v", err)
+	}
+	if !strings.Contains(delOut.String(), "delegated to bot bot-9 (driver=bot epoch=2)") {
+		t.Fatalf("unexpected API delegate output:\n%s", delOut.String())
+	}
+
+	var tcOut bytes.Buffer
+	if err := rescueTakeControlCommand([]string{"task-api-1"}, &tcOut); err != nil {
+		t.Fatalf("rescueTakeControlCommand API: %v", err)
+	}
+	if !strings.Contains(tcOut.String(), "control taken (driver=user epoch=3)") {
+		t.Fatalf("unexpected API take-control output:\n%s", tcOut.String())
 	}
 }
