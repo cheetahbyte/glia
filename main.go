@@ -47,6 +47,8 @@ commands:
                        destroy the sandbox, and open axon on the session.
   rescue <connect <url> <token>|status|disconnect|watch|delegate|take-control>
                        Manage Crumble Rescue connection and live task control.
+  login [--device] <soma-url>
+                       Log in to Soma via OAuth2 (PKCE or --device flow).
   broker <serve|connect> [flags]
                        Run or connect to the live control broker over a Unix socket.
   update               Install the latest commit of the default branch.
@@ -93,8 +95,9 @@ type task struct {
 	Prompt   string    `json:"prompt,omitempty"`
 	Created  time.Time `json:"created"`
 	Fetched  time.Time `json:"fetched,omitzero"`
-	Applied  string    `json:"applied,omitempty"`
-	Stopped  bool      `json:"stopped,omitempty"`
+	Applied     string    `json:"applied,omitempty"`
+	Stopped     bool      `json:"stopped,omitempty"`
+	SomaTokenID string    `json:"somaTokenId,omitempty"`
 }
 
 // Tasks from before sessions were carried over kept the repository at /root/work.
@@ -174,6 +177,7 @@ func main() {
 		"remote":  remote,
 		"back":    back,
 		"rescue":  rescueCommand,
+		"login":   loginCommand,
 		"broker":  brokerCommand,
 		"update":  updateCommand,
 		"version": versionCommand,
@@ -765,6 +769,16 @@ func launch(o launchOptions) error {
 	}
 	models, _ := json.Marshal(map[string]any{"providers": providers})
 	localSomaURL, localSomaTok, hasLocalSoma := somaEndpoint(c)
+	sandboxSomaTok := localSomaTok
+	if hasLocalSoma && localSomaTok != "" {
+		mintedTok, mintedID, err := mintSandboxSomaToken(localSomaURL, localSomaTok, t.ID)
+		if err != nil {
+			step("soma sandbox token unavailable (%v); using existing token", err)
+		} else {
+			sandboxSomaTok = mintedTok
+			t.SomaTokenID = mintedID
+		}
+	}
 	taskBytes := map[string][]byte{
 		"root/.axon/models.json":   models,
 		"root/.axon/settings.json": sandboxSettings(chosenModel),
@@ -773,8 +787,8 @@ func launch(o launchOptions) error {
 		"root/glia/sid":            []byte(t.Session),
 		"root/glia/model":          []byte(chosenModel),
 	}
-	if hasLocalSoma && localSomaTok != "" {
-		taskBytes["root/glia/soma.token"] = []byte(localSomaTok)
+	if hasLocalSoma && sandboxSomaTok != "" {
+		taskBytes["root/glia/soma.token"] = []byte(sandboxSomaTok)
 	}
 	var taskTrees [][2]string
 	for _, name := range rc.Copy {
@@ -803,6 +817,7 @@ func launch(o launchOptions) error {
 	}
 	if bundleMode == "full" {
 		if _, err := git(t.localRepo(), "bundle", "create", "-q", bundle, t.baseRef()); err != nil {
+			revokeSandboxSomaToken(t, c)
 			cleanupCreated()
 			return err
 		}
@@ -810,6 +825,7 @@ func launch(o launchOptions) error {
 
 	created := <-createdCh
 	if created.err != nil {
+		revokeSandboxSomaToken(t, c)
 		return created.err
 	}
 	t.Sandbox = created.id
@@ -1356,6 +1372,7 @@ func back(args []string) error {
 			return err
 		}
 		deleteFromDropbox(t, c)
+		revokeSandboxSomaToken(t, c)
 		return resumeLocalAxon(t)
 	}
 	state, err := remoteState(t, railway{c})
@@ -1377,6 +1394,7 @@ func back(args []string) error {
 				return err
 			}
 			deleteFromDropbox(t, c)
+			revokeSandboxSomaToken(t, c)
 			return resumeLocalAxon(t)
 		}
 		return err
@@ -1483,6 +1501,7 @@ func backTask(t task, c config) error {
 		return err
 	}
 	deleteFromDropbox(t, c)
+	revokeSandboxSomaToken(t, c)
 	step("sandbox destroyed")
 	return resumeLocalAxon(t)
 }
@@ -1796,6 +1815,7 @@ func stop(args []string) error {
 		return err
 	}
 	deleteFromDropbox(t, c)
+	revokeSandboxSomaToken(t, c)
 	fmt.Printf("sandbox of task %s destroyed\n", t.ID)
 	return nil
 }
