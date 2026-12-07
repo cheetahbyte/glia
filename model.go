@@ -199,6 +199,8 @@ func remoteAsk(session, model string) string {
 	if session != "" {
 		command += " --resume " + quote(session)
 	}
-	command += " --model " + quote(model)
+	if model != "" {
+		command += " --model " + quote(model)
+	}
 	return command
 }
