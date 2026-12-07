@@ -480,19 +480,38 @@ func start(args []string) error {
 	return launch(o)
 }
 
-func writeConnectionScript(defaultModel string) string {
+func writeConnectionScript(defaultModel, fallbackURL string) string {
 	py := `import json, os, sys
-host, tok = os.environ.get("SOMA_HOST", ""), os.environ.get("SOMA_TOKEN", "")
-if host and tok:
-    data = {"url": f"http://{host}:7662", "token": tok}
-    if len(sys.argv) > 1 and sys.argv[1]:
-        data["defaultModel"] = sys.argv[1]
-    os.makedirs("/root/.axon", mode=0o700, exist_ok=True)
-    fd = os.open("/root/.axon/connection.json", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+host = os.environ.get("SOMA_HOST", "").strip()
+tok = os.environ.get("SOMA_TOKEN", "").strip()
+tok_file = "` + remoteDir + `/soma.token"
+if not tok and os.path.isfile(tok_file):
+    with open(tok_file, "r") as f:
+        tok = f.read().strip()
+try:
+    os.remove(tok_file)
+except OSError:
+    pass
+url = f"http://{host}:7662" if host else (sys.argv[2] if len(sys.argv) > 2 else "").strip()
+if not url or not tok:
+    sys.exit(0)
+data = {"url": url, "token": tok}
+if len(sys.argv) > 1 and sys.argv[1]:
+    data["defaultModel"] = sys.argv[1]
+roots = {"/root/.axon"}
+axon_home = os.environ.get("AXON_HOME", "").strip()
+if axon_home:
+    roots.add(axon_home)
+home_dir = os.path.expanduser("~")
+if home_dir:
+    roots.add(os.path.join(home_dir, ".axon"))
+for root in roots:
+    os.makedirs(root, mode=0o700, exist_ok=True)
+    fd = os.open(os.path.join(root, "connection.json"), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
         json.dump(data, f)
 `
-	return "python3 -c " + quote(py) + " " + quote(defaultModel)
+	return "python3 -c " + quote(py) + " " + quote(defaultModel) + " " + quote(fallbackURL)
 }
 
 func launch(o launchOptions) error {
@@ -724,6 +743,7 @@ func launch(o launchOptions) error {
 		}
 	}
 	models, _ := json.Marshal(map[string]any{"providers": providers})
+	localSomaURL, localSomaTok, hasLocalSoma := somaEndpoint(c)
 	taskBytes := map[string][]byte{
 		"root/.axon/models.json":   models,
 		"root/.axon/settings.json": sandboxSettings(chosenModel),
@@ -731,6 +751,9 @@ func launch(o launchOptions) error {
 		"root/glia/prompt":         []byte(prompt),
 		"root/glia/sid":            []byte(t.Session),
 		"root/glia/model":          []byte(chosenModel),
+	}
+	if hasLocalSoma && localSomaTok != "" {
+		taskBytes["root/glia/soma.token"] = []byte(localSomaTok)
 	}
 	var taskTrees [][2]string
 	for _, name := range rc.Copy {
@@ -807,7 +830,7 @@ func launch(o launchOptions) error {
 			"set -e",
 			"chmod +x " + remoteAxon,
 			`sed -i "s/__SOMA_HOST__/$SOMA_HOST/" /root/.axon/models.json`,
-			writeConnectionScript(chosenModel),
+			writeConnectionScript(chosenModel, localSomaURL),
 			"git init -q " + quote(t.Repo),
 			"cd " + quote(t.Repo),
 		}
@@ -911,7 +934,7 @@ func launch(o launchOptions) error {
 		taskLines := []string{
 			"set -e",
 			`sed -i "s/__SOMA_HOST__/$SOMA_HOST/" /root/.axon/models.json`,
-			writeConnectionScript(chosenModel),
+			writeConnectionScript(chosenModel, localSomaURL),
 			"git init -q " + quote(t.Repo),
 			"cd " + quote(t.Repo),
 			"git fetch -q " + remoteCacheRepo + " refs/heads/glia-base:refs/heads/" + quote(t.branch()),
