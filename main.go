@@ -45,6 +45,10 @@ commands:
                        sandbox, or return to the sandbox that already has it.
   back [id|name]       Apply the work, or create the named local worktree,
                        destroy the sandbox, and open axon on the session.
+  rescue <connect <url> <token>|status|disconnect>
+                       Manage the Crumble Rescue connection for durable task saves.
+  broker <serve|connect> [flags]
+                       Run or connect to the live control broker over a Unix socket.
   update               Install the latest commit of the default branch.
   version              Print the commit this glia was built from.
 
@@ -169,6 +173,8 @@ func main() {
 		"stop":    stop,
 		"remote":  remote,
 		"back":    back,
+		"rescue":  rescueCommand,
+		"broker":  brokerCommand,
 		"update":  updateCommand,
 		"version": versionCommand,
 	}
@@ -577,6 +583,43 @@ func launch(o launchOptions) error {
 	cpName := checkpointName(t.localRepo(), setupCommand, c.Region)
 	cpMeta, hasCP := loadCheckpoints()[cpName]
 
+	if t.Worktree != "" {
+		t.Base, err = git(repo, "rev-parse", "--verify", "refs/heads/"+t.Worktree)
+		if err != nil {
+			t.Base, err = git(repo, "rev-parse", "HEAD")
+		}
+		if err != nil {
+			return err
+		}
+	} else {
+		snapshot := exec.Command("sh", "-c", snapshotScript)
+		snapshot.Dir = repo
+		snapshot.Stderr = os.Stderr
+		out, err := snapshot.Output()
+		if err != nil {
+			return fmt.Errorf("snapshot: %w", err)
+		}
+		t.Base = strings.TrimSpace(string(out))
+	}
+	if _, err := git(t.localRepo(), "update-ref", t.baseRef(), t.Base); err != nil {
+		return err
+	}
+
+	var rescueEnv map[string]string
+	if rescueCfg, err := loadRescueConfig(); err == nil {
+		uploadToken, _, err := registerRescueTask(t)
+		if err != nil {
+			step("rescue unavailable: %v", err)
+		} else if uploadToken != "" {
+			rescueEnv = map[string]string{
+				"CRUMBLE_RESCUE_URL":          rescueCfg.URL,
+				"CRUMBLE_RESCUE_UPLOAD_TOKEN": uploadToken,
+			}
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		step("rescue disabled: %v", err)
+	}
+
 	step("create sandbox next to %s", c.SomaService)
 	r := railway{c}
 	type createResult struct {
@@ -587,13 +630,13 @@ func launch(o launchOptions) error {
 	createdCh := make(chan createResult, 1)
 	go func() {
 		if hasCP {
-			if id, err := r.createWithCheckpoint(cpName); err == nil {
+			if id, err := r.createWithCheckpoint(cpName, rescueEnv); err == nil {
 				createdCh <- createResult{id: id, usedCP: true}
 				return
 			}
 			deleteCheckpointMeta(cpName)
 		}
-		id, err := r.create()
+		id, err := r.create(rescueEnv)
 		createdCh <- createResult{id: id, usedCP: false, err: err}
 	}()
 	cleanupCreated := func() {
@@ -603,7 +646,7 @@ func launch(o launchOptions) error {
 		}
 	}
 
-	// Prepare git base, linux axon binary, and hashes in parallel while the sandbox boots.
+	// Prepare linux axon binary and hashes in parallel while the sandbox boots.
 	axon := filepath.Join(home(), "axon-linux-amd64")
 	type buildResult struct {
 		sha string
@@ -632,36 +675,6 @@ func launch(o launchOptions) error {
 		homeCh <- homeHashResult{sha: sha, err: err}
 	}()
 
-	if t.Worktree != "" {
-		t.Base, err = git(repo, "rev-parse", "--verify", "refs/heads/"+t.Worktree)
-		if err != nil {
-			t.Base, err = git(repo, "rev-parse", "HEAD")
-		}
-		if err != nil {
-			<-buildCh
-			<-homeCh
-			cleanupCreated()
-			return err
-		}
-	} else {
-		snapshot := exec.Command("sh", "-c", snapshotScript)
-		snapshot.Dir = repo
-		snapshot.Stderr = os.Stderr
-		out, err := snapshot.Output()
-		if err != nil {
-			<-buildCh
-			<-homeCh
-			cleanupCreated()
-			return fmt.Errorf("snapshot: %w", err)
-		}
-		t.Base = strings.TrimSpace(string(out))
-	}
-	if _, err := git(t.localRepo(), "update-ref", t.baseRef(), t.Base); err != nil {
-		<-buildCh
-		<-homeCh
-		cleanupCreated()
-		return err
-	}
 	tmp, err := os.MkdirTemp("", "glia-")
 	if err != nil {
 		<-buildCh
@@ -908,7 +921,7 @@ func launch(o launchOptions) error {
 	}
 	step("start axon")
 	ask := remoteAsk(t.Session, chosenModel)
-	work := "cd " + quote(t.Dir) + " && AXON_REMOTE=" + quote(t.ID) + " " + ask + ` "$(cat ` + remoteDir + `/prompt)" > ` + remoteDir + `/result.json 2> ` + remoteDir + `/log; status=$?; ` + dropboxUploadScript(t) + `; echo "$status" > ` + remoteDir + `/exit; if [ "$status" -eq 0 ]; then rm -f ` + remoteDir + `/model; fi`
+	work := "cd " + quote(t.Dir) + " && AXON_REMOTE=" + quote(t.ID) + " " + ask + ` "$(cat ` + remoteDir + `/prompt)" > ` + remoteDir + `/result.json 2> ` + remoteDir + `/log; status=$?; ` + dropboxUploadScript(t) + "; {\n" + rescueUploadScript(t) + "\n} >/dev/null 2>&1 || true; echo \"$status\" > " + remoteDir + `/exit; if [ "$status" -eq 0 ]; then rm -f ` + remoteDir + `/model; fi`
 	if _, err := r.run(nil, r.args([]string{"exec", "--id", t.Sandbox, "--detach"}, "--", work)); err != nil {
 		return err
 	}
@@ -1143,6 +1156,7 @@ func rpcCommand(args []string) error {
 		`if [ -s ` + sid + ` ]; then ` + remoteAxon + ` rpc --model "$model" --resume "$(cat ` + sid + `)"; elif [ -n "$(ls -A /root/.axon/sessions 2>/dev/null)" ]; then ` + remoteAxon + ` rpc --model "$model" --resume last; else ` + remoteAxon + ` rpc --model "$model"; fi`,
 		"status=$?",
 		dropboxUploadScript(t),
+		"{\n" + rescueUploadScript(t) + "\n} >/dev/null 2>&1 || true",
 		"exit $status",
 	}, "\n")
 	cmd := exec.Command("railway", r.args([]string{"exec", "--id", t.Sandbox}, "--", script)...)
@@ -1190,6 +1204,7 @@ func attachTask(t task, c config, home bool) error {
 			"rm -f " + detachPipe + "; mkfifo " + detachPipe,
 			"if [ -s " + sid + " ]; then " + axon + ` --resume "$(cat ` + sid + `)"; elif [ -n "$(ls -A /root/.axon/sessions 2>/dev/null)" ]; then ` + axon + " -c; else " + axon + "; fi && rm -f " + remoteDir + "/model",
 			dropboxUploadScript(t),
+			"{\n" + rescueUploadScript(t) + "\n} >/dev/null 2>&1 || true",
 			"rm -f " + remoteDir + "/session",
 		}, "; "))
 	}

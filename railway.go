@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
+	"sort"
 	"strings"
 	"time"
 )
@@ -35,21 +36,24 @@ func (r railway) run(stdin io.Reader, args []string) (string, error) {
 
 // create starts a sandbox on the soma service's private network. Railway
 // resolves the token and the address itself, so glia never reads them.
-func (r railway) create() (string, error) {
-	return r.createWithCheckpoint("")
+func (r railway) create(extraVars map[string]string) (string, error) {
+	return r.createWithCheckpoint("", extraVars)
 }
 
-func (r railway) createWithCheckpoint(checkpoint string) (string, error) {
+func (r railway) createWithCheckpoint(checkpoint string, extraVars map[string]string) (string, error) {
 	if checkpoint == "" && r.c.Region != "" {
-		return r.createInRegion(r.c.Region)
+		return r.createInRegion(r.c.Region, extraVars)
 	}
 	args := []string{
 		"--private-network",
 		"--idle-timeout-minutes", fmt.Sprint(r.c.IdleMinutes),
 		"--variable", "SOMA_TOKEN=" + r.c.SomaService + ".SOMA_TOKEN",
 		"--variable", "SOMA_HOST=" + r.c.SomaService + ".RAILWAY_PRIVATE_DOMAIN",
-		"--json",
 	}
+	for _, k := range sortedVarKeys(extraVars) {
+		args = append(args, "--variable", k+"="+extraVars[k])
+	}
+	args = append(args, "--json")
 	if checkpoint != "" {
 		args = append([]string{"--checkpoint", checkpoint}, args...)
 	}
@@ -118,21 +122,25 @@ func (r railway) environmentID() (string, error) {
 	return "", fmt.Errorf("railway environment %q not found in project %s", r.c.Environment, r.c.Project)
 }
 
-func (r railway) createInRegion(region string) (string, error) {
+func (r railway) createInRegion(region string, extraVars map[string]string) (string, error) {
 	envID, err := r.environmentID()
 	if err != nil {
 		return "", err
 	}
 	const mutation = `mutation($input: SandboxCreateInput!) { sandboxCreate(input: $input) { id status region } }`
+	vars := map[string]string{
+		"SOMA_TOKEN": fmt.Sprintf("${{%s.SOMA_TOKEN}}", r.c.SomaService),
+		"SOMA_HOST":  fmt.Sprintf("${{%s.RAILWAY_PRIVATE_DOMAIN}}", r.c.SomaService),
+	}
+	for _, k := range sortedVarKeys(extraVars) {
+		vars[k] = extraVars[k]
+	}
 	input := map[string]any{
 		"environmentId":      envID,
 		"region":             region,
 		"networkIsolation":   "PRIVATE",
 		"idleTimeoutMinutes": r.c.IdleMinutes,
-		"variables": map[string]string{
-			"SOMA_TOKEN": fmt.Sprintf("${{%s.SOMA_TOKEN}}", r.c.SomaService),
-			"SOMA_HOST":  fmt.Sprintf("${{%s.RAILWAY_PRIVATE_DOMAIN}}", r.c.SomaService),
-		},
+		"variables":          vars,
 	}
 	raw, err := r.api(mutation, map[string]any{"input": input})
 	if err != nil {
@@ -342,6 +350,18 @@ func (r railway) downloadOutput(id, script string, limit int) (string, error) {
 		return "", fmt.Errorf("railway sandbox exec: %w", err)
 	}
 	return out.buffer.String(), nil
+}
+
+func sortedVarKeys(vars map[string]string) []string {
+	var keys []string
+	for k, v := range vars {
+		if v == "" || k == "" || k == "SOMA_TOKEN" || k == "SOMA_HOST" {
+			continue
+		}
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 func lastLines(s string, n int) string {

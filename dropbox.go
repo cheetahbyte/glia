@@ -22,7 +22,10 @@ const (
 	dropboxSessionsName = "sessions.tar"
 )
 
-var errNoSavedWork = errors.New("no saved work found on soma")
+var (
+	errNoSavedWork   = errors.New("no saved work found on soma")
+	errDropboxSHA256 = errors.New("SHA-256 mismatch")
+)
 
 // somaEndpoint returns the base URL and bearer token for the user's soma
 // server: explicit somaUrl/somaToken from ~/.glia/config.json, else the first
@@ -100,28 +103,14 @@ except Exception:
 	return strings.Join(lines, "\n")
 }
 
-// fetchFromDropbox downloads a task's bundle and session archive from soma
-// after its sandbox has been destroyed.
-func fetchFromDropbox(t *task, c config) (bool, error) {
-	baseURL, token, ok := somaEndpoint(c)
-	if !ok {
-		return false, errors.New("no soma endpoint configured (set somaUrl/somaToken in ~/.glia/config.json or configure a soma provider in ~/.axon/models.json)")
+func noSavedWorkError(t task) error {
+	if t.Worktree != "" {
+		return fmt.Errorf("%w for task %s; work since the last pull is lost", errNoSavedWork, t.ID)
 	}
-	step("sandbox is gone; fetching saved work from soma")
-	bundle, hasBundle, err := getDropboxArtifact(baseURL, token, t.ID, dropboxBundleName)
-	if err != nil {
-		return false, err
-	}
-	sessions, hasSessions, err := getDropboxArtifact(baseURL, token, t.ID, dropboxSessionsName)
-	if err != nil {
-		return false, err
-	}
-	if !hasBundle && !hasSessions {
-		if t.Worktree != "" {
-			return false, fmt.Errorf("%w for task %s; work since the last pull is lost", errNoSavedWork, t.ID)
-		}
-		return false, fmt.Errorf("%w for task %s", errNoSavedWork, t.ID)
-	}
+	return fmt.Errorf("%w for task %s", errNoSavedWork, t.ID)
+}
+
+func landFetchedWork(t *task, bundle []byte, hasBundle bool, sessions []byte, hasSessions bool) (bool, error) {
 	if hasBundle {
 		if err := landWork(*t, bundle); err != nil {
 			return false, err
@@ -151,6 +140,41 @@ func fetchFromDropbox(t *task, c config) (bool, error) {
 	return hasBundle, saveTask(*t)
 }
 
+// fetchFromDropbox downloads a task's bundle and session archive from soma
+// after its sandbox has been destroyed, falling back to Crumble Rescue when
+// Soma has no saved work or is unreachable.
+func fetchFromDropbox(t *task, c config) (bool, error) {
+	baseURL, token, ok := somaEndpoint(c)
+	if !ok {
+		if rc, err := loadRescueConfig(); err == nil {
+			return fetchFromRescue(t, rc)
+		}
+		return false, errors.New("no soma endpoint configured (set somaUrl/somaToken in ~/.glia/config.json or configure a soma provider in ~/.axon/models.json)")
+	}
+	step("sandbox is gone; fetching saved work from soma")
+	bundle, hasBundle, err := getDropboxArtifact(baseURL, token, t.ID, dropboxBundleName)
+	if err == nil {
+		var sessions []byte
+		var hasSessions bool
+		sessions, hasSessions, err = getDropboxArtifact(baseURL, token, t.ID, dropboxSessionsName)
+		if err == nil {
+			if !hasBundle && !hasSessions {
+				if rc, rerr := loadRescueConfig(); rerr == nil {
+					return fetchFromRescue(t, rc)
+				}
+				return false, noSavedWorkError(*t)
+			}
+			return landFetchedWork(t, bundle, hasBundle, sessions, hasSessions)
+		}
+	}
+	if !errors.Is(err, errDropboxSHA256) {
+		if rc, rerr := loadRescueConfig(); rerr == nil {
+			return fetchFromRescue(t, rc)
+		}
+	}
+	return false, err
+}
+
 func getDropboxArtifact(baseURL, token, taskID, name string) ([]byte, bool, error) {
 	req, err := http.NewRequest(http.MethodGet, baseURL+"/v1/artifacts/"+taskID+"/"+name, nil)
 	if err != nil {
@@ -178,7 +202,7 @@ func getDropboxArtifact(baseURL, token, taskID, name string) ([]byte, bool, erro
 	if want := strings.TrimSpace(resp.Header.Get(somaArtifactSHA256)); want != "" {
 		sum := sha256.Sum256(data)
 		if got := hex.EncodeToString(sum[:]); got != want {
-			return nil, false, fmt.Errorf("soma artifact %s/%s: SHA-256 mismatch", taskID, name)
+			return nil, false, fmt.Errorf("soma artifact %s/%s: %w", taskID, name, errDropboxSHA256)
 		}
 	}
 	return data, true, nil
