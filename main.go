@@ -484,6 +484,20 @@ func start(args []string) error {
 	return launch(o)
 }
 
+func localSomaDefaultModel() string {
+	data, err := os.ReadFile(filepath.Join(axonHome(), "connection.json"))
+	if err != nil {
+		return ""
+	}
+	var conn struct {
+		DefaultModel string `json:"defaultModel"`
+	}
+	if json.Unmarshal(data, &conn) != nil {
+		return ""
+	}
+	return strings.TrimSpace(conn.DefaultModel)
+}
+
 func writeConnectionScript(defaultModel, fallbackURL string) string {
 	py := `import json, os, sys
 host = os.environ.get("SOMA_HOST", "").strip()
@@ -598,6 +612,13 @@ func launch(o launchOptions) error {
 	chosenModel, err := sandboxModel(c, *model, resumedModel)
 	if err != nil {
 		return err
+	}
+	if *model == "" {
+		if connDefault := localSomaDefaultModel(); connDefault != "" {
+			chosenModel = connDefault
+		} else if _, _, hasConn := somaEndpoint(c); hasConn {
+			chosenModel = ""
+		}
 	}
 	if *model == "" && resumedModel != "" && chosenModel != resumedModel {
 		step("session model %s has no Soma route; using %s in the sandbox", resumedModel, chosenModel)
