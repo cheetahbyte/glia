@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A task started while rescue is connected gets glia in its sandbox, which the control broker for delegating and taking control needs. It was never uploaded before, so the broker could not start there. `gliaRepo` names glia's repository for a glia built from changed source.
 - `glia rescue connect <url>` connects through the browser: confirm in Crumble's Rescue settings and glia receives its token on a local listener. Pasting a token still works.
 - `glia rescue bots` lists the account's bots. `glia rescue status`, `bots`, and `delegate` take `--json`.
 - `glia rescue delegate` and `take-control` use Crumble's routes for the connection token. The earlier routes refused that token.

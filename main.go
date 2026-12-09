@@ -60,13 +60,16 @@ Without an id, a command uses the newest running task of this directory.
 `
 
 type config struct {
-	Project     string            `json:"project"`
-	Environment string            `json:"environment"`
-	Region      string            `json:"region,omitempty"`
-	SomaService string            `json:"somaService"`
-	SomaURL     string            `json:"somaUrl,omitempty"`
-	SomaToken   string            `json:"somaToken,omitempty"`
-	AxonRepo    string            `json:"axonRepo"`
+	Project     string `json:"project"`
+	Environment string `json:"environment"`
+	Region      string `json:"region,omitempty"`
+	SomaService string `json:"somaService"`
+	SomaURL     string `json:"somaUrl,omitempty"`
+	SomaToken   string `json:"somaToken,omitempty"`
+	AxonRepo    string `json:"axonRepo"`
+	// GliaRepo is glia's own repository, needed only to give a sandbox a
+	// glia built from changed source.
+	GliaRepo    string            `json:"gliaRepo,omitempty"`
 	Providers   map[string]string `json:"providers"`
 	Model       string            `json:"model"`
 	IdleMinutes int               `json:"idleMinutes"`
@@ -84,17 +87,17 @@ type repoConfig struct {
 }
 
 type task struct {
-	Worktree string    `json:"worktree,omitempty"`
-	Origin   string    `json:"origin,omitempty"`
-	ID       string    `json:"id"`
-	Sandbox  string    `json:"sandbox"`
-	Repo     string    `json:"repo"`
-	Dir      string    `json:"dir"`
-	Base     string    `json:"base"`
-	Session  string    `json:"session,omitempty"`
-	Prompt   string    `json:"prompt,omitempty"`
-	Created  time.Time `json:"created"`
-	Fetched  time.Time `json:"fetched,omitzero"`
+	Worktree    string    `json:"worktree,omitempty"`
+	Origin      string    `json:"origin,omitempty"`
+	ID          string    `json:"id"`
+	Sandbox     string    `json:"sandbox"`
+	Repo        string    `json:"repo"`
+	Dir         string    `json:"dir"`
+	Base        string    `json:"base"`
+	Session     string    `json:"session,omitempty"`
+	Prompt      string    `json:"prompt,omitempty"`
+	Created     time.Time `json:"created"`
+	Fetched     time.Time `json:"fetched,omitzero"`
 	Applied     string    `json:"applied,omitempty"`
 	Stopped     bool      `json:"stopped,omitempty"`
 	SomaTokenID string    `json:"somaTokenId,omitempty"`
@@ -728,6 +731,22 @@ func launch(o launchOptions) error {
 		buildCh <- buildResult{sha: sha, err: err}
 	}()
 
+	// A task that Crumble can take over needs glia's control broker in the
+	// sandbox. Without it the task still runs; only live control is missing.
+	type gliaResult struct {
+		path, sha string
+		err       error
+	}
+	gliaCh := make(chan gliaResult, 1)
+	go func() {
+		if rescueEnv == nil {
+			gliaCh <- gliaResult{}
+			return
+		}
+		path, sha, err := buildSandboxGlia(c)
+		gliaCh <- gliaResult{path, sha, err}
+	}()
+
 	type homeHashResult struct {
 		sha string
 		err error
@@ -742,6 +761,7 @@ func launch(o launchOptions) error {
 	if err != nil {
 		<-buildCh
 		<-homeCh
+		<-gliaCh
 		cleanupCreated()
 		return err
 	}
@@ -752,6 +772,11 @@ func launch(o launchOptions) error {
 
 	bRes := <-buildCh
 	hRes := <-homeCh
+	gRes := <-gliaCh
+	if gRes.err != nil {
+		step("live control is unavailable for this task (%v)", gRes.err)
+		gRes = gliaResult{}
+	}
 	if bRes.err != nil {
 		cleanupCreated()
 		return bRes.err
@@ -841,6 +866,11 @@ func launch(o launchOptions) error {
 				return err
 			}
 		}
+		if gRes.path != "" && gRes.sha != cpMeta.GliaSHA256 {
+			if err := up.tree("root/bin/glia", gRes.path); err != nil {
+				return err
+			}
+		}
 		if hRes.sha != cpMeta.HomeSHA256 {
 			for _, name := range c.Home {
 				if err := up.tree("root/"+filepath.ToSlash(name), filepath.Join(userHome, name)); err != nil {
@@ -866,6 +896,7 @@ func launch(o launchOptions) error {
 		setupLines := []string{
 			"set -e",
 			"chmod +x " + remoteAxon,
+			"[ ! -f " + remoteGlia + " ] || chmod +x " + remoteGlia,
 			`sed -i "s/__SOMA_HOST__/$SOMA_HOST/" /root/.axon/models.json`,
 			writeConnectionScript(chosenModel, localSomaURL),
 			"git init -q " + quote(t.Repo),
@@ -918,6 +949,11 @@ func launch(o launchOptions) error {
 		if err := baseUp.tree("root/bin/axon", axon); err != nil {
 			return err
 		}
+		if gRes.path != "" {
+			if err := baseUp.tree("root/bin/glia", gRes.path); err != nil {
+				return err
+			}
+		}
 		if err := baseUp.tree("root/glia/in.bundle", bundle); err != nil {
 			return err
 		}
@@ -930,6 +966,7 @@ func launch(o launchOptions) error {
 		baseLines := []string{
 			"set -e",
 			"chmod +x " + remoteAxon,
+			"[ ! -f " + remoteGlia + " ] || chmod +x " + remoteGlia,
 			"rm -rf " + remoteCacheRepo,
 			"git init --bare -q " + remoteCacheRepo,
 			"git --git-dir=" + remoteCacheRepo + " fetch -q " + remoteDir + "/in.bundle " + quote(t.baseRef()+":refs/heads/glia-base"),
@@ -950,6 +987,7 @@ func launch(o launchOptions) error {
 			_ = saveCheckpoint(checkpointMeta{
 				Name:         cpName,
 				AxonSHA256:   bRes.sha,
+				GliaSHA256:   gRes.sha,
 				HomeSHA256:   hRes.sha,
 				BaseCommit:   t.Base,
 				SetupCommand: setupCommand,

@@ -26,6 +26,8 @@ The first sandbox launch explicitly selects that model, including interactive an
 
 `home` lists files and folders in your home directory that the sandbox's axon should also have, such as instruction files, hooks and skills: `"home": [".axon/AGENTS.md", ".axon/hooks.json", ".agents"]`. The default is `.axon/AGENTS.md`. Every command axon runs in the sandbox can read them.
 
+`gliaRepo` is optional: the path to glia's own repository. A task started while [Rescue](#rescue) is connected gets a copy of glia in its sandbox, where it lets a Crumble bot take over the task. A glia installed with `go install` builds that copy from its own commit. A glia you built from changed source cannot, so name its repository here.
+
 `idleMinutes` is how long Railway keeps an idle sandbox before it destroys it, along with any work you haven't fetched. The default, 120, is the longest Railway allows.
 
 Install the command:
@@ -117,6 +119,8 @@ Rescue links glia to a Crumble account, so that Crumble keeps a copy of finished
 | `glia rescue watch <task>` | Shows who drives a task and what it is doing. |
 | `glia rescue delegate <task> --bot <id>` | Hands control of a running task to a bot. `--json` prints `{"driver":"bot","botId":…,"epoch":…}`. |
 | `glia rescue take-control <task>` | Takes control back. |
+
+A task can be handed to a bot only when it was started while rescue was connected: `glia start` then puts glia into the sandbox as well. If that build fails, the start says that live control is unavailable and goes on.
 
 ## How it works
 
