@@ -103,6 +103,25 @@ The origin is the main worktree root, even when you start from a linked worktree
 
 While connected through axon, Ctrl+E and `/detach` pull and detach without destroying a remote worktree. `/local` comes home. These behaviors do not change moved sessions.
 
+## Rescue
+
+Rescue links glia to a Crumble account, so that Crumble keeps a copy of finished tasks and a Crumble bot can take over a running one.
+
+| Command | What it does |
+| --- | --- |
+| `glia rescue connect <url>` | Opens Crumble's Rescue settings in your browser. After you confirm there, glia receives a connection token for this computer, checks it, and saves it to `~/.glia/rescue.json`. The connection is listed in Crumble under this computer's host name. |
+| `glia rescue connect <url> <token>` | The same with a token you issued and copied in Crumble, for a machine without a browser. |
+| `glia rescue status` | Says whether rescue is connected, and to which server. `--json` prints `{"connected":…,"url":…}`. |
+| `glia rescue disconnect` | Forgets the connection on this computer. Revoke it in Crumble to end it there. |
+| `glia rescue bots` | Lists the account's bots. `--json` prints an array of `{"id":…,"name":…,"enabled":…}`. |
+| `glia rescue watch <task>` | Shows who drives a task and what it is doing. |
+| `glia rescue delegate <task> --bot <id> [--instruction <text>]` | Hands control of a running task to a bot. `--instruction` tells the bot what to do; Crumble posts it to the bot (ignored with `--socket`). `--json` prints `{"driver":"bot","botId":…,"epoch":…}`. |
+| `glia rescue take-control <task>` | Takes control back. |
+
+`glia rpc`, which axon uses to work in a sandbox, speaks plain `axon rpc` whether or not a control broker runs there. With a broker it adds three things: the `hello` result names the `driver` (`user` or `bot`), a `control_changed` notification reports a new one, and the request `take_control` makes the caller the driver. A request that changes anything fails with `not_driver` while someone else drives. A task registered with Rescue runs under the broker from its first connection, as long as its sandbox has glia; any other task runs `axon rpc` directly. The broker is started in a detached session, so it and the agent outlive your connection. It keeps a tunnel to Crumble open and reconnects when it drops; a Crumble that cannot be reached does not stop the task, only the hand-over to a bot. Under the broker, axon keeps running when you disconnect, and the work is saved to Soma and Crumble after every operation axon finishes, with or without a client attached. `glia rpc --broker` forces the broker.
+
+A task can be handed to a bot only when it was started while rescue was connected: `glia start` then puts glia into the sandbox as well. It builds that copy from the commit your glia was installed from, so glia must come from a pushed commit, as `go install github.com/cheetahbyte/glia@latest` gives. If the build fails, the start says that live control is unavailable and goes on.
+
 ## How it works
 
 - `start` stores your working tree as a commit under `refs/glia/<id>/base`. Your branch, index and files stay as they are.

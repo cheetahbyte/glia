@@ -18,6 +18,7 @@ const remoteCacheRepo = remoteDir + "/cache.git"
 type checkpointMeta struct {
 	Name         string `json:"name"`
 	AxonSHA256   string `json:"axonSha256"`
+	GliaSHA256   string `json:"gliaSha256,omitempty"`
 	HomeSHA256   string `json:"homeSha256"`
 	BaseCommit   string `json:"baseCommit"`
 	SetupCommand string `json:"setupCommand"`

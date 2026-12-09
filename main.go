@@ -84,17 +84,17 @@ type repoConfig struct {
 }
 
 type task struct {
-	Worktree string    `json:"worktree,omitempty"`
-	Origin   string    `json:"origin,omitempty"`
-	ID       string    `json:"id"`
-	Sandbox  string    `json:"sandbox"`
-	Repo     string    `json:"repo"`
-	Dir      string    `json:"dir"`
-	Base     string    `json:"base"`
-	Session  string    `json:"session,omitempty"`
-	Prompt   string    `json:"prompt,omitempty"`
-	Created  time.Time `json:"created"`
-	Fetched  time.Time `json:"fetched,omitzero"`
+	Worktree    string    `json:"worktree,omitempty"`
+	Origin      string    `json:"origin,omitempty"`
+	ID          string    `json:"id"`
+	Sandbox     string    `json:"sandbox"`
+	Repo        string    `json:"repo"`
+	Dir         string    `json:"dir"`
+	Base        string    `json:"base"`
+	Session     string    `json:"session,omitempty"`
+	Prompt      string    `json:"prompt,omitempty"`
+	Created     time.Time `json:"created"`
+	Fetched     time.Time `json:"fetched,omitzero"`
 	Applied     string    `json:"applied,omitempty"`
 	Stopped     bool      `json:"stopped,omitempty"`
 	SomaTokenID string    `json:"somaTokenId,omitempty"`
@@ -484,6 +484,20 @@ func start(args []string) error {
 	return launch(o)
 }
 
+func localSomaDefaultModel() string {
+	data, err := os.ReadFile(filepath.Join(axonHome(), "connection.json"))
+	if err != nil {
+		return ""
+	}
+	var conn struct {
+		DefaultModel string `json:"defaultModel"`
+	}
+	if json.Unmarshal(data, &conn) != nil {
+		return ""
+	}
+	return strings.TrimSpace(conn.DefaultModel)
+}
+
 func writeConnectionScript(defaultModel, fallbackURL string) string {
 	py := `import json, os, sys
 host = os.environ.get("SOMA_HOST", "").strip()
@@ -599,6 +613,13 @@ func launch(o launchOptions) error {
 	if err != nil {
 		return err
 	}
+	if *model == "" {
+		if connDefault := localSomaDefaultModel(); connDefault != "" {
+			chosenModel = connDefault
+		} else if _, _, hasConn := somaEndpoint(c); hasConn {
+			chosenModel = ""
+		}
+	}
 	if *model == "" && resumedModel != "" && chosenModel != resumedModel {
 		step("session model %s has no Soma route; using %s in the sandbox", resumedModel, chosenModel)
 	}
@@ -707,6 +728,22 @@ func launch(o launchOptions) error {
 		buildCh <- buildResult{sha: sha, err: err}
 	}()
 
+	// A task that Crumble can take over needs glia's control broker in the
+	// sandbox. Without it the task still runs; only live control is missing.
+	type gliaResult struct {
+		path, sha string
+		err       error
+	}
+	gliaCh := make(chan gliaResult, 1)
+	go func() {
+		if rescueEnv == nil {
+			gliaCh <- gliaResult{}
+			return
+		}
+		path, sha, err := buildSandboxGlia()
+		gliaCh <- gliaResult{path, sha, err}
+	}()
+
 	type homeHashResult struct {
 		sha string
 		err error
@@ -721,6 +758,7 @@ func launch(o launchOptions) error {
 	if err != nil {
 		<-buildCh
 		<-homeCh
+		<-gliaCh
 		cleanupCreated()
 		return err
 	}
@@ -731,6 +769,11 @@ func launch(o launchOptions) error {
 
 	bRes := <-buildCh
 	hRes := <-homeCh
+	gRes := <-gliaCh
+	if gRes.err != nil {
+		step("live control is unavailable for this task (%v)", gRes.err)
+		gRes = gliaResult{}
+	}
 	if bRes.err != nil {
 		cleanupCreated()
 		return bRes.err
@@ -820,6 +863,11 @@ func launch(o launchOptions) error {
 				return err
 			}
 		}
+		if gRes.path != "" && gRes.sha != cpMeta.GliaSHA256 {
+			if err := up.tree("root/bin/glia", gRes.path); err != nil {
+				return err
+			}
+		}
 		if hRes.sha != cpMeta.HomeSHA256 {
 			for _, name := range c.Home {
 				if err := up.tree("root/"+filepath.ToSlash(name), filepath.Join(userHome, name)); err != nil {
@@ -845,6 +893,7 @@ func launch(o launchOptions) error {
 		setupLines := []string{
 			"set -e",
 			"chmod +x " + remoteAxon,
+			"[ ! -f " + remoteGlia + " ] || chmod +x " + remoteGlia,
 			`sed -i "s/__SOMA_HOST__/$SOMA_HOST/" /root/.axon/models.json`,
 			writeConnectionScript(chosenModel, localSomaURL),
 			"git init -q " + quote(t.Repo),
@@ -897,6 +946,11 @@ func launch(o launchOptions) error {
 		if err := baseUp.tree("root/bin/axon", axon); err != nil {
 			return err
 		}
+		if gRes.path != "" {
+			if err := baseUp.tree("root/bin/glia", gRes.path); err != nil {
+				return err
+			}
+		}
 		if err := baseUp.tree("root/glia/in.bundle", bundle); err != nil {
 			return err
 		}
@@ -909,6 +963,7 @@ func launch(o launchOptions) error {
 		baseLines := []string{
 			"set -e",
 			"chmod +x " + remoteAxon,
+			"[ ! -f " + remoteGlia + " ] || chmod +x " + remoteGlia,
 			"rm -rf " + remoteCacheRepo,
 			"git init --bare -q " + remoteCacheRepo,
 			"git --git-dir=" + remoteCacheRepo + " fetch -q " + remoteDir + "/in.bundle " + quote(t.baseRef()+":refs/heads/glia-base"),
@@ -929,6 +984,7 @@ func launch(o launchOptions) error {
 			_ = saveCheckpoint(checkpointMeta{
 				Name:         cpName,
 				AxonSHA256:   bRes.sha,
+				GliaSHA256:   gRes.sha,
 				HomeSHA256:   hRes.sha,
 				BaseCommit:   t.Base,
 				SetupCommand: setupCommand,
@@ -1213,9 +1269,19 @@ func rpcCommand(args []string) error {
 		return err
 	}
 	r := railway{c}
+	how, err := r.exec(t.Sandbox, nil, rpcProbeScript(t, *useBroker))
+	if err != nil {
+		return err
+	}
 	script := directRpcScript(t)
-	if *useBroker {
-		script = brokerRpcScript(t)
+	switch strings.TrimSpace(how) {
+	case rpcViaStart:
+		if _, err := r.run(nil, r.args([]string{"exec", "--id", t.Sandbox, "--detach"}, "--", brokerStartScript(t))); err != nil {
+			return err
+		}
+		script = brokerAttachScript()
+	case rpcViaBroker:
+		script = brokerAttachScript()
 	}
 	cmd := exec.Command("railway", r.args([]string{"exec", "--id", t.Sandbox}, "--", script)...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr

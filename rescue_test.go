@@ -1203,7 +1203,7 @@ func TestRescueLiveControlCrumbleAPI(t *testing.T) {
 				TaskState:    "active",
 				SaveState:    "none",
 			})
-		case r.Method == http.MethodPost && r.URL.Path == "/v1/rescue-tasks/rtask_99/delegate":
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/rescue/tasks/task-api-1/delegate":
 			var body struct {
 				BotID         string `json:"botId"`
 				ExpectedEpoch uint64 `json:"expectedEpoch"`
@@ -1230,7 +1230,7 @@ func TestRescueLiveControlCrumbleAPI(t *testing.T) {
 				"botId":        botID,
 				"controlEpoch": epoch,
 			})
-		case r.Method == http.MethodPost && r.URL.Path == "/v1/rescue-tasks/rtask_99/take-control":
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/rescue/tasks/task-api-1/take-control":
 			var body struct {
 				ExpectedEpoch uint64 `json:"expectedEpoch"`
 			}
