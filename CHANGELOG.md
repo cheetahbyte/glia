@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `glia rpc` accepts a model named the way Soma names it, such as `chatgpt/gpt-6.1-sol`, when the sandbox's axon is connected to Soma through `connection.json`. Since the sandbox model follows the local Soma default, every connection was refused with "has no Soma route" for a provider that `providers` in the config does not map.
+- A control broker that fails to start says why. Its start runs detached, and its errors went nowhere.
+
 - `glia rescue delegate --instruction <text>` sends the owner's instruction to Crumble with the hand-over, so the bot knows what to do. Without it the request is unchanged. The flag is ignored with `--socket`.
 - The control broker starts in a detached session instead of in the background of the connecting one, and `glia rpc` removes the socket of a broker that is gone, as after a stopped sandbox.
 - The broker no longer exits when it cannot reach Crumble. It retries the tunnel, also after it drops.
