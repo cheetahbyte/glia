@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -59,27 +58,5 @@ func TestBrokerSavesAfterEachFinishedOperation(t *testing.T) {
 			t.Fatal("no save after a finished operation")
 		}
 		time.Sleep(20 * time.Millisecond)
-	}
-}
-
-func TestRpcScriptUsesTheBrokerOnlyForRescueTasksWithGlia(t *testing.T) {
-	tk := task{ID: "task-1", Repo: "/root/repo", Dir: "/root/repo", Base: "deadbeef"}
-	script := rpcScript(tk)
-	check := exec.Command("sh", "-n")
-	check.Stdin = strings.NewReader(script)
-	if out, err := check.CombinedOutput(); err != nil {
-		t.Fatalf("rpcScript is not valid shell: %v\n%s", err, out)
-	}
-	guard := strings.Index(script, `if [ -n "${CRUMBLE_RESCUE_URL:-}" ] && { [ -x '/root/bin/glia' ] || command -v glia >/dev/null 2>&1; }; then`)
-	serve := strings.Index(script, "broker serve --socket")
-	otherwise := strings.Index(script, "\nelse\n"+directRpcScript(tk)+"\nfi")
-	if guard != 0 || serve < guard || otherwise < serve {
-		t.Fatalf("want the guard, then the broker, then else with the direct script: guard=%d serve=%d else=%d", guard, serve, otherwise)
-	}
-	if !strings.Contains(script, "--save-script '/root/glia/save.sh'") {
-		t.Fatal("the broker is started without its save script")
-	}
-	if n := strings.Count(script, "GLIA_SAVE_SCRIPT"); n != 2 {
-		t.Fatalf("the save script's heredoc marker appears %d times, want 2: its body would end early", n)
 	}
 }

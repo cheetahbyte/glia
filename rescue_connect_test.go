@@ -223,3 +223,68 @@ func TestRescueDelegateJSONUsesTheTokenRoute(t *testing.T) {
 		t.Fatalf("delegate request body = %q: want bot-1 with the task's epoch 4", delegated)
 	}
 }
+
+// Crumble's stored epoch is behind the broker's on a task's first hand-over:
+// it refuses with the current epoch, and glia must use that one.
+func TestRescueDelegateRetriesWithTheEpochCrumbleReports(t *testing.T) {
+	t.Setenv("GLIA_HOME", t.TempDir())
+	var expected []uint64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Method + " " + r.URL.Path {
+		case "GET /v1/rescue/tasks/task-7":
+			_, _ = w.Write([]byte(`{"id":"rtask_1","gliaTaskId":"task-7","driver":"user","controlEpoch":0}`))
+		case "POST /v1/rescue/tasks/task-7/delegate":
+			var body struct{ ExpectedEpoch uint64 }
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			expected = append(expected, body.ExpectedEpoch)
+			if body.ExpectedEpoch != 1 {
+				w.WriteHeader(http.StatusConflict)
+				_, _ = w.Write([]byte(`{"error":"epoch_conflict","driver":"user","controlEpoch":1}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"id":"rtask_1","driver":"bot","botId":"bot-1","controlEpoch":2}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	if err := saveRescueConfig(rescueConfig{URL: srv.URL, Token: testRescueToken}); err != nil {
+		t.Fatal(err)
+	}
+
+	var out bytes.Buffer
+	if err := rescueDelegateCommand([]string{"task-7", "--bot", "bot-1"}, &out); err != nil {
+		t.Fatalf("delegate: %v", err)
+	}
+	if len(expected) != 2 || expected[0] != 0 || expected[1] != 1 {
+		t.Fatalf("epochs sent = %v, want Crumble's stored 0, then the 1 it reported", expected)
+	}
+	if !strings.Contains(out.String(), "epoch=2") {
+		t.Errorf("output %q", out.String())
+	}
+
+	expected = nil
+	if err := rescueDelegateCommand([]string{"task-7", "--bot", "bot-1", "--epoch", "5"}, &out); err == nil || len(expected) != 1 {
+		t.Fatalf("with --epoch: err %v, requests %v: want one request and the conflict reported", err, expected)
+	}
+}
+
+func TestRescueConnectAcceptsTheBrowsersOriginForADefaultPort(t *testing.T) {
+	for clean, origin := range map[string]string{
+		"https://crumble.example:443":  "https://crumble.example",
+		"https://crumble.example:8443": "https://crumble.example:8443",
+		"http://localhost:80":          "http://localhost",
+	} {
+		delivered := ""
+		h := rescueConnectHandler(clean, "state-1", func(token string) { delivered = token })
+		form := url.Values{"token": {testRescueToken}, "state": {"state-1"}, "origin": {origin}}
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK || delivered != testRescueToken {
+			t.Errorf("%s with browser origin %s: status %d, delivered %q", clean, origin, rec.Code, delivered)
+		}
+	}
+}

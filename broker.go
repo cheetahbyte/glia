@@ -24,6 +24,7 @@ const (
 	defaultBrokerSocket = remoteDir + "/control.sock"
 	remoteGlia          = "/root/bin/glia"
 	remoteSaveScript    = remoteDir + "/save.sh"
+	brokerLog           = remoteDir + "/broker.log"
 	brokerMaxFrameBytes = 64 << 20
 	brokerSendQueueSize = 512
 	brokerShutdownWait  = 2 * time.Second
@@ -989,11 +990,7 @@ func brokerServeCommand(args []string) error {
 	defer stop()
 
 	if wantTunnel {
-		if err := b.AttachTunnel(ctx, cURL, tID, cTok); err != nil {
-			_ = ln.Close()
-			b.Shutdown()
-			return err
-		}
+		go b.maintainTunnel(ctx, cURL, tID, cTok)
 	}
 
 	return b.Serve(ctx, ln)
@@ -1161,23 +1158,63 @@ func listenBrokerSocket(socketPath string) (net.Listener, error) {
 	return ln, nil
 }
 
-// brokerRpcScript builds the sandbox shell script for broker-backed `glia rpc`.
-// If /root/glia/control.sock already exists, it attaches directly via
-// `glia broker connect` without restarting `axon rpc`. Otherwise it starts
-// `glia broker serve` detached (forwarding Crumble tunnel env vars when present)
-// and then attaches to the socket.
-func brokerRpcScript(t task) string {
-	sid := remoteDir + "/sid"
-	sock := defaultBrokerSocket
-	brokerLog := remoteDir + "/broker.log"
+// The scripts below are what `glia rpc` runs in the sandbox, in three steps:
+// a probe that says how to connect, a detached start of the broker when one
+// is needed, and the attach itself.
+
+const (
+	rpcViaBroker = "broker" // a broker runs: attach to it
+	rpcViaStart  = "start"  // start a broker, then attach
+	rpcViaDirect = "direct" // run axon rpc directly, without a broker
+)
+
+const brokerGliaLines = `glia_bin=` + "'" + remoteGlia + "'" + `
+if [ ! -x "$glia_bin" ]; then glia_bin="$(command -v glia 2>/dev/null || true)"; fi`
+
+// rpcProbeScript prints one of the rpcVia words. A task registered with
+// Rescue, in a sandbox that has glia, works under the control broker, so that
+// a bot can take it over and its work is saved after every operation. Any
+// other task runs axon rpc directly, as before there was a broker. force asks
+// for the broker regardless of Rescue. A socket left behind by a broker that
+// is gone, as after the sandbox was stopped, is removed.
+func rpcProbeScript(t task, force bool) string {
+	want := `[ -n "${CRUMBLE_RESCUE_URL:-}" ]`
+	if force {
+		want = "true"
+	}
+	sock := quote(defaultBrokerSocket)
 	return strings.Join([]string{
-		"sock=" + quote(sock),
-		"glia_bin=" + quote(remoteGlia),
-		`if [ ! -x "$glia_bin" ]; then glia_bin="$(command -v glia 2>/dev/null || true)"; fi`,
-		`if [ -z "$glia_bin" ]; then echo 'glia binary not found in sandbox' >&2; exit 1; fi`,
-		`if [ -S "$sock" ]; then exec "$glia_bin" broker connect --rpc --socket "$sock"; fi`,
+		brokerGliaLines,
+		"if [ -S " + sock + " ] && ! python3 -c 'import socket,sys; socket.socket(socket.AF_UNIX).connect(sys.argv[1])' " + sock + " 2>/dev/null; then rm -f " + sock + "; fi",
+		`if [ -S ` + sock + ` ] && [ -n "$glia_bin" ]; then echo ` + rpcViaBroker + `; exit 0; fi`,
+		`if ! ` + want + `; then echo ` + rpcViaDirect + `; exit 0; fi`,
+		`if [ -z "$glia_bin" ]; then`,
+		ternary(force, `  echo 'glia binary not found in sandbox' >&2; exit 1`, `  echo `+rpcViaDirect+`; exit 0`),
+		`fi`,
 		"if [ -s " + remoteDir + "/session ]; then echo " + quote(fmt.Sprintf("axon is already open in the sandbox (glia attach %s)", t.ID)) + " >&2; exit 1; fi",
 		"if [ -s " + remoteDir + "/prompt ] && [ ! -f " + remoteDir + "/exit ]; then echo " + quote(fmt.Sprintf("axon is still working on the prompt; see glia status %s", t.ID)) + " >&2; exit 1; fi",
+		"echo " + rpcViaStart,
+	}, "\n")
+}
+
+func ternary(cond bool, yes, no string) string {
+	if cond {
+		return yes
+	}
+	return no
+}
+
+// brokerStartScript runs `glia broker serve` in the foreground. glia runs it
+// in a detached exec, so that the broker and its axon rpc outlive every
+// client's session. It forwards the Crumble tunnel settings when the sandbox
+// has them, and writes the script the broker saves the work with.
+func brokerStartScript(t task) string {
+	sid := remoteDir + "/sid"
+	return strings.Join([]string{
+		"sock=" + quote(defaultBrokerSocket),
+		brokerGliaLines,
+		`if [ -z "$glia_bin" ]; then echo 'glia binary not found in sandbox' >&2; exit 1; fi`,
+		`if [ -S "$sock" ]; then exit 0; fi`,
 		`model=$(python3 -c ` + quote(remoteSelectModelScript) + ` /root/.axon ` + quote(remoteDir) + ` ` + quote(t.remoteCwd()) + `) || exit 1`,
 		"cd " + quote(t.remoteCwd()),
 		"[ -s " + sid + " ] || python3 -c 'import json;print(json.load(open(\"" + remoteDir + "/result.json\"))[\"session_id\"])' > " + sid + " 2>/dev/null || true",
@@ -1190,30 +1227,24 @@ func brokerRpcScript(t task) string {
 		`if [ -n "${CRUMBLE_RESCUE_URL:-}" ] && [ -n "${CRUMBLE_RESCUE_CONTROL_TOKEN:-}" ]; then set -- "$@" --crumble-url "$CRUMBLE_RESCUE_URL" --control-token "$CRUMBLE_RESCUE_CONTROL_TOKEN" --task-id "${GLIA_TASK_ID:-` + t.ID + `}"; fi`,
 		`set -- "$@" -- --model "$model"`,
 		`if [ -s ` + sid + ` ]; then set -- "$@" --resume "$(cat ` + sid + `)"; elif [ -n "$(ls -A /root/.axon/sessions 2>/dev/null)" ]; then set -- "$@" --resume last; fi`,
-		`nohup "$glia_bin" "$@" </dev/null >` + quote(brokerLog) + ` 2>&1 &`,
-		`broker_pid=$!`,
-		`i=0`,
-		`while [ ! -S "$sock" ]; do`,
-		`  if ! kill -0 "$broker_pid" 2>/dev/null; then cat ` + quote(brokerLog) + ` >&2 2>/dev/null || true; exit 1; fi`,
-		`  i=$((i + 1))`,
-		`  if [ "$i" -ge 100 ]; then echo "timed out waiting for broker socket $sock" >&2; exit 1; fi`,
-		`  sleep 0.05`,
-		`done`,
-		`exec "$glia_bin" broker connect --rpc --socket "$sock"`,
+		`exec "$glia_bin" "$@" </dev/null >` + quote(brokerLog) + ` 2>&1`,
 	}, "\n")
 }
 
-// rpcScript is what `glia rpc` runs in the sandbox. A task registered with
-// Rescue, in a sandbox that has glia, works under the control broker, so that
-// a bot can take it over and its work is saved after every operation. Any
-// other task runs `axon rpc` directly, as before there was a broker.
-func rpcScript(t task) string {
+// brokerAttachScript waits for the broker's socket, for a broker that was
+// started a moment ago, and then serves the caller as an axon rpc client.
+func brokerAttachScript() string {
 	return strings.Join([]string{
-		`if [ -n "${CRUMBLE_RESCUE_URL:-}" ] && { [ -x ` + quote(remoteGlia) + ` ] || command -v glia >/dev/null 2>&1; }; then`,
-		brokerRpcScript(t),
-		"else",
-		directRpcScript(t),
-		"fi",
+		"sock=" + quote(defaultBrokerSocket),
+		brokerGliaLines,
+		`if [ -z "$glia_bin" ]; then echo 'glia binary not found in sandbox' >&2; exit 1; fi`,
+		`i=0`,
+		`while [ ! -S "$sock" ]; do`,
+		`  i=$((i + 1))`,
+		`  if [ "$i" -ge 200 ]; then echo "the control broker did not start:" >&2; tail -n 15 ` + quote(brokerLog) + ` >&2 2>/dev/null || true; exit 1; fi`,
+		`  sleep 0.05`,
+		`done`,
+		`exec "$glia_bin" broker connect --rpc --socket "$sock"`,
 	}, "\n")
 }
 

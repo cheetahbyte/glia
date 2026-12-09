@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -33,6 +34,8 @@ const (
 
 // brokerTunnelURL builds the Crumble outbound control WebSocket URL from a
 // base Crumble URL and Glia task ID, enforcing validateRescueURL rules.
+var tunnelRetryMin, tunnelRetryMax = 2 * time.Second, time.Minute
+
 func brokerTunnelURL(rawBaseURL, taskID string) (string, error) {
 	baseURL, err := validateRescueURL(rawBaseURL)
 	if err != nil {
@@ -439,4 +442,39 @@ func (b *controlBroker) AttachTunnel(ctx context.Context, rawURL, taskID, token 
 		b.handleStream(ws)
 	}()
 	return nil
+}
+
+// maintainTunnel keeps the outbound tunnel to Crumble open: it connects,
+// serves it until it closes, and connects again, until ctx ends. Without the
+// tunnel a bot cannot take the task over, but the task itself goes on, so a
+// Crumble that cannot be reached must not stop the broker.
+func (b *controlBroker) maintainTunnel(ctx context.Context, rawURL, taskID, token string) {
+	wsURL, err := brokerTunnelURL(rawURL, taskID)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "control tunnel:", err)
+		return
+	}
+	wait := tunnelRetryMin
+	for ctx.Err() == nil && !b.isClosed() {
+		ws, err := dialBrokerWS(ctx, wsURL, token)
+		if err == nil {
+			wait = tunnelRetryMin
+			stopWatch := context.AfterFunc(ctx, func() { _ = ws.Close() })
+			b.connWG.Add(1)
+			b.handleStream(ws)
+			stopWatch()
+		} else {
+			fmt.Fprintln(os.Stderr, "control tunnel:", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-b.closedCh:
+			return
+		case <-time.After(wait):
+		}
+		if wait *= 2; wait > tunnelRetryMax {
+			wait = tunnelRetryMax
+		}
+	}
 }

@@ -481,30 +481,16 @@ func rescueDelegateCommand(args []string, out io.Writer) error {
 		}
 		epoch = taskInfo.ControlEpoch
 	}
-	payload, err := json.Marshal(struct {
-		BotID         string `json:"botId"`
-		ExpectedEpoch uint64 `json:"expectedEpoch"`
-	}{
-		BotID:         bot,
-		ExpectedEpoch: epoch,
+	resp, err := postRescueControl(rc, taskID, "delegate", epoch, !epochSet, func(epoch uint64) any {
+		return struct {
+			BotID         string `json:"botId"`
+			ExpectedEpoch uint64 `json:"expectedEpoch"`
+		}{bot, epoch}
 	})
 	if err != nil {
 		return err
 	}
-	reqPath := "/v1/rescue/tasks/" + url.PathEscape(taskID) + "/delegate"
-	req, err := newRescueRequest(http.MethodPost, rc.URL, reqPath, rc.Token, bytes.NewReader(payload))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := rescueHTTPClient(15 * time.Second).Do(req)
-	if err != nil {
-		return err
-	}
 	defer resp.Body.Close()
-	if err := checkRescueControlHTTPResponse("delegate", resp); err != nil {
-		return err
-	}
 	var res struct {
 		ID           string `json:"id"`
 		Driver       string `json:"driver"`
@@ -600,28 +586,15 @@ func rescueTakeControlCommand(args []string, out io.Writer) error {
 		}
 		epoch = taskInfo.ControlEpoch
 	}
-	payload, err := json.Marshal(struct {
-		ExpectedEpoch uint64 `json:"expectedEpoch"`
-	}{
-		ExpectedEpoch: epoch,
+	resp, err := postRescueControl(rc, taskID, "take-control", epoch, !epochSet, func(epoch uint64) any {
+		return struct {
+			ExpectedEpoch uint64 `json:"expectedEpoch"`
+		}{epoch}
 	})
 	if err != nil {
 		return err
 	}
-	reqPath := "/v1/rescue/tasks/" + url.PathEscape(taskID) + "/take-control"
-	req, err := newRescueRequest(http.MethodPost, rc.URL, reqPath, rc.Token, bytes.NewReader(payload))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := rescueHTTPClient(15 * time.Second).Do(req)
-	if err != nil {
-		return err
-	}
 	defer resp.Body.Close()
-	if err := checkRescueControlHTTPResponse("take-control", resp); err != nil {
-		return err
-	}
 	var res struct {
 		ID           string `json:"id"`
 		Driver       string `json:"driver"`
@@ -635,6 +608,48 @@ func rescueTakeControlCommand(args []string, out io.Writer) error {
 	}
 	fmt.Fprintf(out, "control taken (driver=%s epoch=%d)\n", res.Driver, res.ControlEpoch)
 	return nil
+}
+
+// postRescueControl sends a delegate or take-control request for the task.
+// Crumble's stored epoch is behind the broker's until a first change of
+// control went through Crumble, and a refusal names the current one. So when
+// the caller did not fix the epoch, one refusal is answered with a second
+// request that uses the epoch Crumble reported.
+func postRescueControl(rc rescueConfig, taskID, verb string, epoch uint64, retry bool, body func(epoch uint64) any) (*http.Response, error) {
+	for {
+		payload, err := json.Marshal(body(epoch))
+		if err != nil {
+			return nil, err
+		}
+		reqPath := "/v1/rescue/tasks/" + url.PathEscape(taskID) + "/" + verb
+		req, err := newRescueRequest(http.MethodPost, rc.URL, reqPath, rc.Token, bytes.NewReader(payload))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := rescueHTTPClient(15 * time.Second).Do(req)
+		if err != nil {
+			return nil, err
+		}
+		if resp.StatusCode == http.StatusConflict && retry {
+			raw, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+			resp.Body.Close()
+			var conflict struct {
+				Error        string `json:"error"`
+				ControlEpoch uint64 `json:"controlEpoch"`
+			}
+			if json.Unmarshal(raw, &conflict) == nil && conflict.Error == "epoch_conflict" && conflict.ControlEpoch != epoch {
+				epoch, retry = conflict.ControlEpoch, false
+				continue
+			}
+			resp.Body = io.NopCloser(bytes.NewReader(raw))
+		}
+		if err := checkRescueControlHTTPResponse(verb, resp); err != nil {
+			resp.Body.Close()
+			return nil, err
+		}
+		return resp, nil
+	}
 }
 
 func checkRescueControlHTTPResponse(verb string, resp *http.Response) error {

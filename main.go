@@ -1272,9 +1272,19 @@ func rpcCommand(args []string) error {
 		return err
 	}
 	r := railway{c}
-	script := rpcScript(t)
-	if *useBroker {
-		script = brokerRpcScript(t)
+	how, err := r.exec(t.Sandbox, nil, rpcProbeScript(t, *useBroker))
+	if err != nil {
+		return err
+	}
+	script := directRpcScript(t)
+	switch strings.TrimSpace(how) {
+	case rpcViaStart:
+		if _, err := r.run(nil, r.args([]string{"exec", "--id", t.Sandbox, "--detach"}, "--", brokerStartScript(t))); err != nil {
+			return err
+		}
+		script = brokerAttachScript()
+	case rpcViaBroker:
+		script = brokerAttachScript()
 	}
 	cmd := exec.Command("railway", r.args([]string{"exec", "--id", t.Sandbox}, "--", script)...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr

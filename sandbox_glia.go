@@ -60,6 +60,9 @@ func buildSandboxGlia(c config) (path, sha string, err error) {
 	}
 	build.Env = append(env, "GOOS=linux", "GOARCH=amd64", "CGO_ENABLED=0", "GOBIN=")
 	if msg, err := build.CombinedOutput(); err != nil {
+		if dir == "" {
+			return "", "", fmt.Errorf(`cannot fetch glia at %s, which happens when that commit is not pushed; set "gliaRepo" in the config to glia's repository: %s`, short(commit), lastLines(string(msg), 3))
+		}
 		return "", "", fmt.Errorf("build glia: %s", lastLines(string(msg), 10))
 	}
 	if dir == "" {

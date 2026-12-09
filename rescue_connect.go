@@ -85,7 +85,15 @@ func rescueConnectBrowser(ctx context.Context, rawURL string, open func(string) 
 func rescueConnectHandler(cleanURL, state string, deliver func(token string)) http.Handler {
 	wantOrigin := cleanURL
 	if u, err := url.Parse(cleanURL); err == nil {
-		wantOrigin = u.Scheme + "://" + u.Host
+		// A browser's origin leaves out the scheme's default port.
+		host := u.Host
+		if port := u.Port(); u.Scheme == "https" && port == "443" || u.Scheme == "http" && port == "80" {
+			host = u.Hostname()
+			if strings.Contains(host, ":") {
+				host = "[" + host + "]"
+			}
+		}
+		wantOrigin = u.Scheme + "://" + host
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		refuse := func(status int, msg string) {
