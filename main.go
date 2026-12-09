@@ -67,9 +67,6 @@ type config struct {
 	SomaURL     string `json:"somaUrl,omitempty"`
 	SomaToken   string `json:"somaToken,omitempty"`
 	AxonRepo    string `json:"axonRepo"`
-	// GliaRepo is glia's own repository, needed only to give a sandbox a
-	// glia built from changed source.
-	GliaRepo    string            `json:"gliaRepo,omitempty"`
 	Providers   map[string]string `json:"providers"`
 	Model       string            `json:"model"`
 	IdleMinutes int               `json:"idleMinutes"`
@@ -743,7 +740,7 @@ func launch(o launchOptions) error {
 			gliaCh <- gliaResult{}
 			return
 		}
-		path, sha, err := buildSandboxGlia(c)
+		path, sha, err := buildSandboxGlia()
 		gliaCh <- gliaResult{path, sha, err}
 	}()
 
