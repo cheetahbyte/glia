@@ -60,13 +60,13 @@ Without an id, a command uses the newest running task of this directory.
 `
 
 type config struct {
-	Project     string `json:"project"`
-	Environment string `json:"environment"`
-	Region      string `json:"region,omitempty"`
-	SomaService string `json:"somaService"`
-	SomaURL     string `json:"somaUrl,omitempty"`
-	SomaToken   string `json:"somaToken,omitempty"`
-	AxonRepo    string `json:"axonRepo"`
+	Project     string            `json:"project"`
+	Environment string            `json:"environment"`
+	Region      string            `json:"region,omitempty"`
+	SomaService string            `json:"somaService"`
+	SomaURL     string            `json:"somaUrl,omitempty"`
+	SomaToken   string            `json:"somaToken,omitempty"`
+	AxonRepo    string            `json:"axonRepo"`
 	Providers   map[string]string `json:"providers"`
 	Model       string            `json:"model"`
 	IdleMinutes int               `json:"idleMinutes"`
