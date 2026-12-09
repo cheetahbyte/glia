@@ -136,6 +136,9 @@ func remoteModel(t task, r railway) (string, error) {
 // remoteSelectModelScript prints the chosen provider/model for axon inside the
 // sandbox, applying the same routing rules as sandboxModel. Used by rpcCommand
 // so it does not need a separate SSH round-trip to pick the model.
+// A sandbox whose axon is connected to Soma directly, through connection.json,
+// names models the way Soma does, so every provider/model has a route there;
+// only without it must the provider be one that models.json maps.
 const remoteSelectModelScript = `import glob, json, os, sys
 home, control, directory = sys.argv[1:]
 def read(path):
@@ -147,11 +150,19 @@ def read(path):
 with open(os.path.join(home, "models.json")) as f:
     providers = json.load(f).get("providers", {})
 soma_providers = {name: p.get("upstream", "") for name, p in providers.items() if p.get("api") == "soma"}
+connection = read(os.path.join(home, "connection.json"))
+connected = False
+if connection:
+    try:
+        parsed = json.loads(connection)
+        connected = bool(parsed.get("url") and parsed.get("token"))
+    except json.JSONDecodeError:
+        pass
 def has_route(m):
     if "/" not in m:
         return False
     prov, name = m.split("/", 1)
-    return bool(prov and name and str(soma_providers.get(prov, "")).strip())
+    return bool(prov and name and (connected or str(soma_providers.get(prov, "")).strip()))
 with open(os.path.join(home, "settings.json")) as f:
     default = json.load(f).get("defaultModel", "")
 sid = read(os.path.join(control, "sid"))

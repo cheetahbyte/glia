@@ -1206,11 +1206,14 @@ func ternary(cond bool, yes, no string) string {
 
 // brokerStartScript runs `glia broker serve` in the foreground. glia runs it
 // in a detached exec, so that the broker and its axon rpc outlive every
-// client's session. It forwards the Crumble tunnel settings when the sandbox
+// client's session. Nobody reads a detached exec's output, so the script
+// sends its own errors to the broker's log, which the attach shows when the
+// broker does not come up. It forwards the Crumble tunnel settings when the sandbox
 // has them, and writes the script the broker saves the work with.
 func brokerStartScript(t task) string {
 	sid := remoteDir + "/sid"
 	return strings.Join([]string{
+		"exec 2>" + quote(brokerLog),
 		"sock=" + quote(defaultBrokerSocket),
 		brokerGliaLines,
 		`if [ -z "$glia_bin" ]; then echo 'glia binary not found in sandbox' >&2; exit 1; fi`,

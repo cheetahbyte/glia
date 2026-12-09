@@ -149,3 +149,17 @@ func TestBrokerStartScriptServesInTheForegroundWithTunnelAndSave(t *testing.T) {
 		t.Errorf("the save script's heredoc marker appears %d times, want 2: its body would end early", n)
 	}
 }
+
+// The start runs detached, so nobody sees what it prints. Its errors must
+// land in the broker's log, which the attach shows when no broker comes up.
+func TestBrokerStartScriptLogsItsOwnFailure(t *testing.T) {
+	rewrite, dir, _ := sandboxDirs(t, false)
+	out, err := exec.Command("/bin/sh", "-c", "PATH=/usr/bin:/bin; "+rewrite(brokerStartScript(rpcTestTask))).CombinedOutput()
+	if err == nil {
+		t.Fatalf("the start succeeded without a glia binary: %s", out)
+	}
+	logged, _ := os.ReadFile(filepath.Join(dir, "broker.log"))
+	if !strings.Contains(string(logged), "glia binary not found in sandbox") {
+		t.Fatalf("broker.log = %q, want the reason the start failed", logged)
+	}
+}
