@@ -106,9 +106,13 @@ func TestRescueConnectBrowserRefusesEverythingButTheConfirmedPost(t *testing.T) 
 
 	_, err := connectInBrowser(t, srv.URL, func(u *url.URL) {
 		state := u.Query().Get("state")
+		wrong := "x" + state[1:]
+		if wrong == state {
+			wrong = "y" + state[1:]
+		}
 		base := "http://127.0.0.1:" + u.Query().Get("connect")
 		for name, fields := range map[string]url.Values{
-			"wrong state":  {"token": {"acct_9.attacker"}, "state": {"x" + state[1:]}, "origin": {srv.URL}},
+			"wrong state":  {"token": {"acct_9.attacker"}, "state": {wrong}, "origin": {srv.URL}},
 			"no state":     {"token": {"acct_9.attacker"}, "origin": {srv.URL}},
 			"wrong origin": {"token": {"acct_9.attacker"}, "state": {state}, "origin": {"https://evil.example"}},
 			"bad token":    {"token": {"two words"}, "state": {state}, "origin": {srv.URL}},
