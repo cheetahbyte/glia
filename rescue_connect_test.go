@@ -228,6 +228,99 @@ func TestRescueDelegateJSONUsesTheTokenRoute(t *testing.T) {
 	}
 }
 
+func TestRescueDelegateWithInstructionSendsItInTheBody(t *testing.T) {
+	t.Setenv("GLIA_HOME", t.TempDir())
+	var delegated string
+	srv := rescueTestServer(t, &delegated)
+	if err := saveRescueConfig(rescueConfig{URL: srv.URL, Token: testRescueToken}); err != nil {
+		t.Fatal(err)
+	}
+	const instruction = "fix \"it\"\n$HOME -x"
+	if err := rescueDelegateCommand([]string{"task-7", "--bot", "bot-1", "--instruction", instruction}, &bytes.Buffer{}); err != nil {
+		t.Fatal(err)
+	}
+	var sent struct{ Instruction *string }
+	if err := json.Unmarshal([]byte(delegated), &sent); err != nil || sent.Instruction == nil || *sent.Instruction != instruction {
+		t.Fatalf("delegate request body = %q, %v: want instruction %q unchanged", delegated, err, instruction)
+	}
+}
+
+func TestRescueDelegateWithoutInstructionSendsNoInstructionField(t *testing.T) {
+	t.Setenv("GLIA_HOME", t.TempDir())
+	var delegated string
+	srv := rescueTestServer(t, &delegated)
+	if err := saveRescueConfig(rescueConfig{URL: srv.URL, Token: testRescueToken}); err != nil {
+		t.Fatal(err)
+	}
+	if err := rescueDelegateCommand([]string{"task-7", "--bot", "bot-1"}, &bytes.Buffer{}); err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(delegated), &fields); err != nil {
+		t.Fatalf("body %q: %v", delegated, err)
+	}
+	if _, ok := fields["instruction"]; ok {
+		t.Fatalf("body %q has an instruction key", delegated)
+	}
+}
+
+func TestRescueDelegateRetryKeepsTheInstruction(t *testing.T) {
+	t.Setenv("GLIA_HOME", t.TempDir())
+	var instructions []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Method + " " + r.URL.Path {
+		case "GET /v1/rescue/tasks/task-7":
+			_, _ = w.Write([]byte(`{"id":"rtask_1","gliaTaskId":"task-7","driver":"user","controlEpoch":0}`))
+		case "POST /v1/rescue/tasks/task-7/delegate":
+			var body struct {
+				Instruction   string
+				ExpectedEpoch uint64
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			instructions = append(instructions, body.Instruction)
+			if body.ExpectedEpoch != 1 {
+				w.WriteHeader(http.StatusConflict)
+				_, _ = w.Write([]byte(`{"error":"epoch_conflict","driver":"user","controlEpoch":1}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"id":"rtask_1","driver":"bot","botId":"bot-1","controlEpoch":2}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	if err := saveRescueConfig(rescueConfig{URL: srv.URL, Token: testRescueToken}); err != nil {
+		t.Fatal(err)
+	}
+	if err := rescueDelegateCommand([]string{"task-7", "--bot", "bot-1", "--instruction", "go on"}, &bytes.Buffer{}); err != nil {
+		t.Fatal(err)
+	}
+	if len(instructions) != 2 || instructions[0] != "go on" || instructions[1] != "go on" {
+		t.Fatalf("instructions sent = %q, want it in both attempts", instructions)
+	}
+}
+
+func TestRescueDelegateRefusesABlankInstructionBeforeAnyRequest(t *testing.T) {
+	t.Setenv("GLIA_HOME", t.TempDir())
+	requests := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+	if err := saveRescueConfig(rescueConfig{URL: srv.URL, Token: testRescueToken}); err != nil {
+		t.Fatal(err)
+	}
+	err := rescueDelegateCommand([]string{"task-7", "--bot", "bot-1", "--instruction", " \n\t "}, &bytes.Buffer{})
+	if err == nil || !strings.Contains(err.Error(), "instruction") {
+		t.Fatalf("err = %v, want an instruction error", err)
+	}
+	if requests != 0 {
+		t.Fatalf("%d requests sent, want none", requests)
+	}
+}
+
 // Crumble's stored epoch is behind the broker's on a task's first hand-over:
 // it refuses with the current epoch, and glia must use that one.
 func TestRescueDelegateRetriesWithTheEpochCrumbleReports(t *testing.T) {
@@ -290,5 +383,30 @@ func TestRescueConnectAcceptsTheBrowsersOriginForADefaultPort(t *testing.T) {
 		if rec.Code != http.StatusOK || delivered != testRescueToken {
 			t.Errorf("%s with browser origin %s: status %d, delivered %q", clean, origin, rec.Code, delivered)
 		}
+	}
+}
+
+// Axon passes the instruction in one argument, --instruction=<text>, placed
+// after the task and before --json, so that text with a leading dash is not
+// read as a flag.
+func TestRescueDelegateTakesTheInstructionAsAxonPassesIt(t *testing.T) {
+	t.Setenv("GLIA_HOME", t.TempDir())
+	var delegated string
+	srv := rescueTestServer(t, &delegated)
+	if err := saveRescueConfig(rescueConfig{URL: srv.URL, Token: testRescueToken}); err != nil {
+		t.Fatal(err)
+	}
+	const instruction = "-x \"q\"\n$HOME"
+	var out bytes.Buffer
+	if err := rescueDelegateCommand([]string{"task-7", "--bot", "bot-1", "--instruction=" + instruction, "--json"}, &out); err != nil {
+		t.Fatal(err)
+	}
+	var sent struct{ Instruction string }
+	if err := json.Unmarshal([]byte(delegated), &sent); err != nil || sent.Instruction != instruction {
+		t.Fatalf("delegate request body = %q, %v: want instruction %q unchanged", delegated, err, instruction)
+	}
+	var res struct{ Driver string }
+	if err := json.Unmarshal(out.Bytes(), &res); err != nil || res.Driver != "bot" {
+		t.Fatalf("--json after the instruction was not honoured: %q", out.String())
 	}
 }

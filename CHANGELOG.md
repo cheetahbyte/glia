@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `glia rescue delegate --instruction <text>` sends the owner's instruction to Crumble with the hand-over, so the bot knows what to do. Without it the request is unchanged. The flag is ignored with `--socket`.
 - The control broker starts in a detached session instead of in the background of the connecting one, and `glia rpc` removes the socket of a broker that is gone, as after a stopped sandbox.
 - The broker no longer exits when it cannot reach Crumble. It retries the tunnel, also after it drops.
 - `glia rescue delegate` and `take-control` answer Crumble's first epoch refusal with the epoch it reports. A task's first hand-over was always refused before.

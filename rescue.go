@@ -415,6 +415,7 @@ func rescueDelegateCommand(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("rescue delegate", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	botID := fs.String("bot", "", "bot ID to delegate control to")
+	instruction := fs.String("instruction", "", "what the bot should do first (ignored with --socket)")
 	asJSON := fs.Bool("json", false, "print the result as JSON")
 	sockPath := fs.String("socket", "", "direct control broker Unix socket path")
 	var expectedEpoch uint64
@@ -423,14 +424,21 @@ func rescueDelegateCommand(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	epochSet := false
+	epochSet, instructionSet := false, false
 	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "epoch" {
+		switch f.Name {
+		case "epoch":
 			epochSet = true
+		case "instruction":
+			instructionSet = true
 		}
 	})
 	if len(pos) > 1 {
-		return errors.New("usage: glia rescue delegate [<task-id>] --bot <bot-id> [--socket <path>] [--epoch <n>]")
+		return errors.New("usage: glia rescue delegate [<task-id>] --bot <bot-id> [--instruction <text>] [--socket <path>] [--epoch <n>]")
+	}
+	text := strings.TrimSpace(*instruction)
+	if instructionSet && text == "" {
+		return errors.New("rescue delegate --instruction must not be empty")
 	}
 	bot := strings.TrimSpace(*botID)
 	if bot == "" {
@@ -485,7 +493,8 @@ func rescueDelegateCommand(args []string, out io.Writer) error {
 		return struct {
 			BotID         string `json:"botId"`
 			ExpectedEpoch uint64 `json:"expectedEpoch"`
-		}{bot, epoch}
+			Instruction   string `json:"instruction,omitempty"`
+		}{bot, epoch, text}
 	})
 	if err != nil {
 		return err
