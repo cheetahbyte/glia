@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -12,8 +13,10 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -220,7 +223,7 @@ func verifyRescueConnection(rawURL, token string) (string, error) {
 	return cleanURL, nil
 }
 
-const rescueUsage = "usage: glia rescue <connect <url> <token>|status|disconnect|watch|delegate|take-control>"
+const rescueUsage = "usage: glia rescue <connect <url> [<token>]|status [--json]|disconnect|bots [--json]|watch|delegate|take-control>"
 
 func parseInterspersedFlags(fs *flag.FlagSet, args []string) ([]string, error) {
 	var positional []string
@@ -248,8 +251,18 @@ func rescueCommand(args []string) error {
 	}
 	switch args[0] {
 	case "connect":
+		if len(args) == 2 {
+			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
+			cleanURL, err := rescueConnectBrowser(ctx, args[1], openBrowserURL, os.Stderr)
+			if err != nil {
+				return err
+			}
+			fmt.Printf("connected rescue to %s\n", cleanURL)
+			return nil
+		}
 		if len(args) != 3 {
-			return errors.New("usage: glia rescue connect <url> <token>")
+			return errors.New("usage: glia rescue connect <url> [<token>]")
 		}
 		cleanURL, err := verifyRescueConnection(args[1], args[2])
 		if err != nil {
@@ -261,19 +274,9 @@ func rescueCommand(args []string) error {
 		fmt.Printf("connected rescue to %s\n", cleanURL)
 		return nil
 	case "status":
-		if len(args) != 1 {
-			return errors.New("usage: glia rescue status")
-		}
-		rc, err := loadRescueConfig()
-		if errors.Is(err, os.ErrNotExist) {
-			fmt.Println("rescue: not connected")
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		fmt.Printf("rescue: connected to %s\n", rc.URL)
-		return nil
+		return rescueStatusCommand(args[1:], os.Stdout)
+	case "bots":
+		return rescueBotsCommand(args[1:], os.Stdout)
 	case "disconnect":
 		if len(args) != 1 {
 			return errors.New("usage: glia rescue disconnect")
@@ -376,7 +379,7 @@ func rescueWatchCommand(args []string, out io.Writer) error {
 	}
 	rc, err := loadRescueConfig()
 	if errors.Is(err, os.ErrNotExist) {
-		return errors.New("rescue is not connected; run glia rescue connect <url> <token> or pass --socket <path>")
+		return errors.New("rescue is not connected; run glia rescue connect <url> or pass --socket <path>")
 	}
 	if err != nil {
 		return err
@@ -412,6 +415,7 @@ func rescueDelegateCommand(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("rescue delegate", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	botID := fs.String("bot", "", "bot ID to delegate control to")
+	asJSON := fs.Bool("json", false, "print the result as JSON")
 	sockPath := fs.String("socket", "", "direct control broker Unix socket path")
 	var expectedEpoch uint64
 	fs.Uint64Var(&expectedEpoch, "epoch", 0, "expected control epoch for CAS (auto-detected if omitted)")
@@ -456,8 +460,7 @@ func rescueDelegateCommand(args []string, out io.Writer) error {
 		if err != nil {
 			return fmt.Errorf("delegate failed: %w", err)
 		}
-		fmt.Fprintf(out, "delegated to bot %s (driver=%s epoch=%d)\n", bot, res.Driver, res.Epoch)
-		return nil
+		return printRescueDelegated(out, *asJSON, res.Driver, bot, res.Epoch)
 	}
 
 	if taskID == "" {
@@ -465,20 +468,16 @@ func rescueDelegateCommand(args []string, out io.Writer) error {
 	}
 	rc, err := loadRescueConfig()
 	if errors.Is(err, os.ErrNotExist) {
-		return errors.New("rescue is not connected; run glia rescue connect <url> <token> or pass --socket <path>")
+		return errors.New("rescue is not connected; run glia rescue connect <url> or pass --socket <path>")
 	}
 	if err != nil {
 		return err
 	}
-	targetID := taskID
 	epoch := expectedEpoch
 	if !epochSet {
 		taskInfo, err := getRescueTask(rc, taskID)
 		if err != nil {
 			return err
-		}
-		if taskInfo.ID != "" {
-			targetID = taskInfo.ID
 		}
 		epoch = taskInfo.ControlEpoch
 	}
@@ -492,7 +491,7 @@ func rescueDelegateCommand(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	reqPath := "/v1/rescue-tasks/" + url.PathEscape(targetID) + "/delegate"
+	reqPath := "/v1/rescue/tasks/" + url.PathEscape(taskID) + "/delegate"
 	req, err := newRescueRequest(http.MethodPost, rc.URL, reqPath, rc.Token, bytes.NewReader(payload))
 	if err != nil {
 		return err
@@ -521,7 +520,18 @@ func rescueDelegateCommand(args []string, out io.Writer) error {
 	if res.Driver == "" {
 		res.Driver = "bot"
 	}
-	fmt.Fprintf(out, "delegated to bot %s (driver=%s epoch=%d)\n", res.BotID, res.Driver, res.ControlEpoch)
+	return printRescueDelegated(out, *asJSON, res.Driver, res.BotID, res.ControlEpoch)
+}
+
+func printRescueDelegated(out io.Writer, asJSON bool, driver, botID string, epoch uint64) error {
+	if asJSON {
+		return json.NewEncoder(out).Encode(struct {
+			Driver string `json:"driver"`
+			BotID  string `json:"botId"`
+			Epoch  uint64 `json:"epoch"`
+		}{driver, botID, epoch})
+	}
+	fmt.Fprintf(out, "delegated to bot %s (driver=%s epoch=%d)\n", botID, driver, epoch)
 	return nil
 }
 
@@ -582,15 +592,11 @@ func rescueTakeControlCommand(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	targetID := taskID
 	epoch := expectedEpoch
 	if !epochSet {
 		taskInfo, err := getRescueTask(rc, taskID)
 		if err != nil {
 			return err
-		}
-		if taskInfo.ID != "" {
-			targetID = taskInfo.ID
 		}
 		epoch = taskInfo.ControlEpoch
 	}
@@ -602,7 +608,7 @@ func rescueTakeControlCommand(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	reqPath := "/v1/rescue-tasks/" + url.PathEscape(targetID) + "/take-control"
+	reqPath := "/v1/rescue/tasks/" + url.PathEscape(taskID) + "/take-control"
 	req, err := newRescueRequest(http.MethodPost, rc.URL, reqPath, rc.Token, bytes.NewReader(payload))
 	if err != nil {
 		return err

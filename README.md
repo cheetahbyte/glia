@@ -103,6 +103,21 @@ The origin is the main worktree root, even when you start from a linked worktree
 
 While connected through axon, Ctrl+E and `/detach` pull and detach without destroying a remote worktree. `/local` comes home. These behaviors do not change moved sessions.
 
+## Rescue
+
+Rescue links glia to a Crumble account, so that Crumble keeps a copy of finished tasks and a Crumble bot can take over a running one.
+
+| Command | What it does |
+| --- | --- |
+| `glia rescue connect <url>` | Opens Crumble's Rescue settings in your browser. After you confirm there, glia receives a connection token for this computer, checks it, and saves it to `~/.glia/rescue.json`. The connection is listed in Crumble under this computer's host name. |
+| `glia rescue connect <url> <token>` | The same with a token you issued and copied in Crumble, for a machine without a browser. |
+| `glia rescue status` | Says whether rescue is connected, and to which server. `--json` prints `{"connected":…,"url":…}`. |
+| `glia rescue disconnect` | Forgets the connection on this computer. Revoke it in Crumble to end it there. |
+| `glia rescue bots` | Lists the account's bots. `--json` prints an array of `{"id":…,"name":…,"enabled":…}`. |
+| `glia rescue watch <task>` | Shows who drives a task and what it is doing. |
+| `glia rescue delegate <task> --bot <id>` | Hands control of a running task to a bot. `--json` prints `{"driver":"bot","botId":…,"epoch":…}`. |
+| `glia rescue take-control <task>` | Takes control back. |
+
 ## How it works
 
 - `start` stores your working tree as a commit under `refs/glia/<id>/base`. Your branch, index and files stay as they are.

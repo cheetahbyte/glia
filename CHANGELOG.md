@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `glia rescue connect <url>` connects through the browser: confirm in Crumble's Rescue settings and glia receives its token on a local listener. Pasting a token still works.
+- `glia rescue bots` lists the account's bots. `glia rescue status`, `bots`, and `delegate` take `--json`.
+- `glia rescue delegate` and `take-control` use Crumble's routes for the connection token. The earlier routes refused that token.
+
 - Start named remote worktrees with `glia start --worktree NAME`, without creating a local branch or directory. `--check` validates the start and reports JSON.
 - Pull remote worktrees with `glia fetch NAME`; bring them home with `glia back NAME` into a reserved sibling worktree, preserving uncommitted changes.
 - Resolve running worktree names within their origin repository and list them with `glia list --json --here`.
