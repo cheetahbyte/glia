@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A task registered with Rescue now works under the control broker from its first connection, so it can be handed to a bot without restarting anything. The broker saves the work after every operation axon finishes, whether a client is attached or not; before, a save ran only when `axon rpc` exited. A sandbox without glia, and a task without Rescue, connect directly as before.
 - `glia rpc` speaks `axon rpc` to its client when a control broker runs in the sandbox, so axon can connect to a task a bot may take over. Before, the client got the broker's own protocol and its `hello` was refused. See Rescue in the README for the three additions.
 - A task started while rescue is connected gets glia in its sandbox, which the control broker for delegating and taking control needs. It was never uploaded before, so the broker could not start there. `gliaRepo` names glia's repository for a glia built from changed source.
 - `glia rescue connect <url>` connects through the browser: confirm in Crumble's Rescue settings and glia receives its token on a local listener. Pasting a token still works.

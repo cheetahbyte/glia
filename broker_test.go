@@ -233,6 +233,12 @@ func TestHelperBrokerAxonProcess(t *testing.T) {
 			})
 			fmt.Println(string(resp))
 
+		case "finish_op":
+			ev, _ := json.Marshal(map[string]any{"type": "operation_finished", "operation_id": "op1", "outcome": "completed"})
+			fmt.Println(string(ev))
+			resp, _ := json.Marshal(map[string]any{"id": req.ID, "result": map[string]any{}})
+			fmt.Println(string(resp))
+
 		case "hang_and_die":
 			if stateFile != "" {
 				_ = os.WriteFile(stateFile+".hanging", []byte("1"), 0o600)

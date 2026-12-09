@@ -23,6 +23,7 @@ import (
 const (
 	defaultBrokerSocket = remoteDir + "/control.sock"
 	remoteGlia          = "/root/bin/glia"
+	remoteSaveScript    = remoteDir + "/save.sh"
 	brokerMaxFrameBytes = 64 << 20
 	brokerSendQueueSize = 512
 	brokerShutdownWait  = 2 * time.Second
@@ -286,6 +287,41 @@ type controlBroker struct {
 
 	exitMu  sync.Mutex
 	exitErr error
+
+	// saveScript, when set, is a shell script that saves the work. It runs
+	// after each operation axon finishes, so that a task is saved whether a
+	// client is attached or not. saveWake holds at most one waiting run.
+	saveScript string
+	saveWake   chan struct{}
+}
+
+// startSaving makes the broker run script after every finished operation.
+// Runs never overlap, and operations that finish during a run cause one more.
+func (b *controlBroker) startSaving(script string) {
+	b.saveScript = script
+	b.saveWake = make(chan struct{}, 1)
+	go func() {
+		for {
+			select {
+			case <-b.saveWake:
+				cmd := exec.Command("sh", script)
+				cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
+				_ = cmd.Run()
+			case <-b.axonDone:
+				return
+			}
+		}
+	}()
+}
+
+func (b *controlBroker) operationFinished() {
+	if b.saveWake == nil {
+		return
+	}
+	select {
+	case b.saveWake <- struct{}{}:
+	default:
+	}
 }
 
 func startControlBroker(axonBin, workDir string, helloParams json.RawMessage, axonArgs ...string) (*controlBroker, error) {
@@ -475,6 +511,12 @@ func (b *controlBroker) readAxonLoop() {
 		}
 		if json.Valid(line) {
 			b.broadcast(brokerResp{Type: "axon_event", Frame: json.RawMessage(line)})
+			var note struct {
+				Type string `json:"type"`
+			}
+			if json.Unmarshal(line, &note) == nil && note.Type == "operation_finished" {
+				b.operationFinished()
+			}
 		}
 	}
 }
@@ -879,6 +921,7 @@ func brokerServeCommand(args []string) error {
 	crumbleURL := fs.String("crumble-url", os.Getenv("CRUMBLE_RESCUE_URL"), "Crumble base URL for outbound control WebSocket tunnel")
 	controlToken := fs.String("control-token", os.Getenv("CRUMBLE_RESCUE_CONTROL_TOKEN"), "short-lived Crumble control token for outbound tunnel")
 	taskID := fs.String("task-id", os.Getenv("GLIA_TASK_ID"), "Glia task ID for outbound control tunnel")
+	saveScript := fs.String("save-script", "", "shell script to run after each operation axon finishes, to save the work")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -929,6 +972,10 @@ func brokerServeCommand(args []string) error {
 	b, err := startControlBroker(resolvedAxon, *cwd, helloParams, fs.Args()...)
 	if err != nil {
 		return err
+	}
+
+	if *saveScript != "" {
+		b.startSaving(*saveScript)
 	}
 
 	ln, err := listenBrokerSocket(*sockPath)
@@ -1135,7 +1182,11 @@ func brokerRpcScript(t task) string {
 		"cd " + quote(t.remoteCwd()),
 		"[ -s " + sid + " ] || python3 -c 'import json;print(json.load(open(\"" + remoteDir + "/result.json\"))[\"session_id\"])' > " + sid + " 2>/dev/null || true",
 		"export AXON_REMOTE=" + quote(t.ID),
-		`set -- broker serve --socket "$sock" --axon ` + quote(remoteAxon) + ` --cwd ` + quote(t.remoteCwd()),
+		"cat > " + quote(remoteSaveScript) + " <<'GLIA_SAVE_SCRIPT'",
+		dropboxUploadScript(t),
+		"{\n" + rescueUploadScript(t) + "\n} >/dev/null 2>&1 || true",
+		"GLIA_SAVE_SCRIPT",
+		`set -- broker serve --socket "$sock" --axon ` + quote(remoteAxon) + ` --cwd ` + quote(t.remoteCwd()) + ` --save-script ` + quote(remoteSaveScript),
 		`if [ -n "${CRUMBLE_RESCUE_URL:-}" ] && [ -n "${CRUMBLE_RESCUE_CONTROL_TOKEN:-}" ]; then set -- "$@" --crumble-url "$CRUMBLE_RESCUE_URL" --control-token "$CRUMBLE_RESCUE_CONTROL_TOKEN" --task-id "${GLIA_TASK_ID:-` + t.ID + `}"; fi`,
 		`set -- "$@" -- --model "$model"`,
 		`if [ -s ` + sid + ` ]; then set -- "$@" --resume "$(cat ` + sid + `)"; elif [ -n "$(ls -A /root/.axon/sessions 2>/dev/null)" ]; then set -- "$@" --resume last; fi`,
@@ -1149,6 +1200,20 @@ func brokerRpcScript(t task) string {
 		`  sleep 0.05`,
 		`done`,
 		`exec "$glia_bin" broker connect --rpc --socket "$sock"`,
+	}, "\n")
+}
+
+// rpcScript is what `glia rpc` runs in the sandbox. A task registered with
+// Rescue, in a sandbox that has glia, works under the control broker, so that
+// a bot can take it over and its work is saved after every operation. Any
+// other task runs `axon rpc` directly, as before there was a broker.
+func rpcScript(t task) string {
+	return strings.Join([]string{
+		`if [ -n "${CRUMBLE_RESCUE_URL:-}" ] && { [ -x ` + quote(remoteGlia) + ` ] || command -v glia >/dev/null 2>&1; }; then`,
+		brokerRpcScript(t),
+		"else",
+		directRpcScript(t),
+		"fi",
 	}, "\n")
 }
 

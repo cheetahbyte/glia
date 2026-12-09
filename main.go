@@ -1272,7 +1272,7 @@ func rpcCommand(args []string) error {
 		return err
 	}
 	r := railway{c}
-	script := directRpcScript(t)
+	script := rpcScript(t)
 	if *useBroker {
 		script = brokerRpcScript(t)
 	}
