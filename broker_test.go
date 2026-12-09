@@ -1093,7 +1093,7 @@ func TestBrokerRpcScriptGeneration(t *testing.T) {
 	}
 
 	// Must attach to an existing /root/glia/control.sock BEFORE any broker serve or axon invocation.
-	attachIdx := strings.Index(script, `if [ -S "$sock" ]; then exec "$glia_bin" broker connect --socket "$sock"; fi`)
+	attachIdx := strings.Index(script, `if [ -S "$sock" ]; then exec "$glia_bin" broker connect --rpc --socket "$sock"; fi`)
 	serveIdx := strings.Index(script, "broker serve --socket")
 	if attachIdx < 0 {
 		t.Fatalf("brokerRpcScript missing existing-socket attach guard:\n%s", script)
@@ -1159,7 +1159,7 @@ func TestBrokerRpcScriptGeneration(t *testing.T) {
 		t.Fatalf("read invocation log: %v", err)
 	}
 	logged := strings.TrimSpace(string(loggedBytes))
-	wantLog := "broker connect --socket " + sock
+	wantLog := "broker connect --rpc --socket " + sock
 	if logged != wantLog {
 		t.Fatalf("existing-socket script invoked %q, want %q", logged, wantLog)
 	}

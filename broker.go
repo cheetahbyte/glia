@@ -955,6 +955,7 @@ func brokerServeCommand(args []string) error {
 func brokerConnectCommand(args []string) error {
 	fs := flag.NewFlagSet("broker connect", flag.ContinueOnError)
 	sockPath := fs.String("socket", defaultBrokerSocket, "unix socket path to connect to")
+	asRPC := fs.Bool("rpc", false, "serve an axon rpc client on stdio instead of passing the broker's protocol through")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -964,7 +965,11 @@ func brokerConnectCommand(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	err := brokerConnect(ctx, *sockPath, os.Stdin, os.Stdout)
+	connect := brokerConnect
+	if *asRPC {
+		connect = brokerConnectRPC
+	}
+	err := connect(ctx, *sockPath, os.Stdin, os.Stdout)
 	if errors.Is(err, context.Canceled) {
 		return nil
 	}
@@ -1123,7 +1128,7 @@ func brokerRpcScript(t task) string {
 		"glia_bin=" + quote(remoteGlia),
 		`if [ ! -x "$glia_bin" ]; then glia_bin="$(command -v glia 2>/dev/null || true)"; fi`,
 		`if [ -z "$glia_bin" ]; then echo 'glia binary not found in sandbox' >&2; exit 1; fi`,
-		`if [ -S "$sock" ]; then exec "$glia_bin" broker connect --socket "$sock"; fi`,
+		`if [ -S "$sock" ]; then exec "$glia_bin" broker connect --rpc --socket "$sock"; fi`,
 		"if [ -s " + remoteDir + "/session ]; then echo " + quote(fmt.Sprintf("axon is already open in the sandbox (glia attach %s)", t.ID)) + " >&2; exit 1; fi",
 		"if [ -s " + remoteDir + "/prompt ] && [ ! -f " + remoteDir + "/exit ]; then echo " + quote(fmt.Sprintf("axon is still working on the prompt; see glia status %s", t.ID)) + " >&2; exit 1; fi",
 		`model=$(python3 -c ` + quote(remoteSelectModelScript) + ` /root/.axon ` + quote(remoteDir) + ` ` + quote(t.remoteCwd()) + `) || exit 1`,
@@ -1143,7 +1148,7 @@ func brokerRpcScript(t task) string {
 		`  if [ "$i" -ge 100 ]; then echo "timed out waiting for broker socket $sock" >&2; exit 1; fi`,
 		`  sleep 0.05`,
 		`done`,
-		`exec "$glia_bin" broker connect --socket "$sock"`,
+		`exec "$glia_bin" broker connect --rpc --socket "$sock"`,
 	}, "\n")
 }
 
@@ -1158,7 +1163,7 @@ func directRpcScript(t task) string {
 		"if [ -S " + quote(sock) + " ]; then",
 		"  glia_bin=" + quote(remoteGlia),
 		`  if [ ! -x "$glia_bin" ]; then glia_bin="$(command -v glia 2>/dev/null || true)"; fi`,
-		`  if [ -n "$glia_bin" ]; then exec "$glia_bin" broker connect --socket ` + quote(sock) + `; fi`,
+		`  if [ -n "$glia_bin" ]; then exec "$glia_bin" broker connect --rpc --socket ` + quote(sock) + `; fi`,
 		"fi",
 		"if [ -s " + remoteDir + "/session ]; then echo " + quote(fmt.Sprintf("axon is already open in the sandbox (glia attach %s)", t.ID)) + " >&2; exit 1; fi",
 		"if [ -s " + remoteDir + "/prompt ] && [ ! -f " + remoteDir + "/exit ]; then echo " + quote(fmt.Sprintf("axon is still working on the prompt; see glia status %s", t.ID)) + " >&2; exit 1; fi",

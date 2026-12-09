@@ -120,6 +120,8 @@ Rescue links glia to a Crumble account, so that Crumble keeps a copy of finished
 | `glia rescue delegate <task> --bot <id>` | Hands control of a running task to a bot. `--json` prints `{"driver":"bot","botId":…,"epoch":…}`. |
 | `glia rescue take-control <task>` | Takes control back. |
 
+`glia rpc`, which axon uses to work in a sandbox, speaks plain `axon rpc` whether or not a control broker runs there. With a broker it adds three things: the `hello` result names the `driver` (`user` or `bot`), a `control_changed` notification reports a new one, and the request `take_control` makes the caller the driver. A request that changes anything fails with `not_driver` while someone else drives. `glia rpc --broker` starts the broker when none runs.
+
 A task can be handed to a bot only when it was started while rescue was connected: `glia start` then puts glia into the sandbox as well. If that build fails, the start says that live control is unavailable and goes on.
 
 ## How it works
