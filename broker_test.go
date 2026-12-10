@@ -233,6 +233,14 @@ func TestHelperBrokerAxonProcess(t *testing.T) {
 			})
 			fmt.Println(string(resp))
 
+		case "answer", "dismiss":
+			rpcErr := map[string]any{"code": "stale_question", "message": "The question is already resolved."}
+			if req.Method == "answer" {
+				rpcErr["reason"] = "dismissed"
+			}
+			resp, _ := json.Marshal(map[string]any{"id": req.ID, "error": rpcErr})
+			fmt.Println(string(resp))
+
 		case "finish_op":
 			ev, _ := json.Marshal(map[string]any{"type": "operation_finished", "operation_id": "op1", "outcome": "completed"})
 			fmt.Println(string(ev))

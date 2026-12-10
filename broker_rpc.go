@@ -225,11 +225,13 @@ func (b *rpcBridge) reply(id int64, result json.RawMessage, rpcErr *brokerErr) {
 			Error struct {
 				Code    string `json:"code"`
 				Message string `json:"message"`
+				Reason  string `json:"reason,omitempty"`
 			} `json:"error"`
 		}{ID: id, Error: struct {
 			Code    string `json:"code"`
 			Message string `json:"message"`
-		}{rpcErr.Code, rpcErr.Message}})
+			Reason  string `json:"reason,omitempty"`
+		}{rpcErr.Code, rpcErr.Message, rpcErr.Reason}})
 		b.writeClient(data)
 		return
 	}

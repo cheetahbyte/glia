@@ -160,6 +160,52 @@ func TestBridgeHelloAnswersLikeAxonAndDrives(t *testing.T) {
 	}
 }
 
+func TestBridgePreservesAxonErrorReason(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		method string
+		reason string
+	}{
+		{"with reason", "answer", "dismissed"},
+		{"without reason", "dismiss", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, connect := bridgeToBroker(t)
+			c := connect()
+			if _, code := c.call("hello", nil); code != "" {
+				t.Fatalf("hello: %q", code)
+			}
+			c.nextID++
+			req, _ := json.Marshal(map[string]any{
+				"id": c.nextID, "method": tc.method,
+				"params": map[string]any{"question_id": "q1", "text": "Try again"},
+			})
+			if _, err := c.w.Write(append(req, '\n')); err != nil {
+				t.Fatal(err)
+			}
+			line := c.next()
+			var id int64
+			if err := json.Unmarshal(line["id"], &id); err != nil || id != c.nextID {
+				t.Fatalf("response id = %s, want %d", line["id"], c.nextID)
+			}
+			var rpcErr map[string]any
+			if err := json.Unmarshal(line["error"], &rpcErr); err != nil {
+				t.Fatalf("decode error: %v", err)
+			}
+			if rpcErr["code"] != "stale_question" || rpcErr["message"] != "The question is already resolved." {
+				t.Fatalf("error = %v, want original code and message", rpcErr)
+			}
+			if tc.reason != "" {
+				if rpcErr["reason"] != tc.reason {
+					t.Fatalf("error = %v, want reason %q", rpcErr, tc.reason)
+				}
+			} else if _, present := rpcErr["reason"]; present {
+				t.Fatalf("error = %v, want no reason key", rpcErr)
+			}
+		})
+	}
+}
+
 func TestBridgeDeliversAxonEventsUnwrapped(t *testing.T) {
 	_, connect := bridgeToBroker(t)
 	c := connect()
