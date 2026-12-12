@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The control broker preserves Axon's error `reason`, including why a question was closed when a retry returns `stale_question`. Errors without a reason stay unchanged.
+
 - `glia rpc` accepts a model named the way Soma names it, such as `chatgpt/gpt-6.1-sol`, when the sandbox's axon is connected to Soma through `connection.json`. Since the sandbox model follows the local Soma default, every connection was refused with "has no Soma route" for a provider that `providers` in the config does not map.
 - A control broker that fails to start says why. Its start runs detached, and its errors went nowhere.
 

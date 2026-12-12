@@ -53,6 +53,7 @@ type brokerResp struct {
 type brokerErr struct {
 	Code              string `json:"code"`
 	Message           string `json:"message"`
+	Reason            string `json:"reason,omitempty"`
 	Driver            string `json:"driver,omitempty"`
 	Epoch             uint64 `json:"epoch,omitempty"`
 	SupportedVersions []int  `json:"supported_versions,omitempty"`
