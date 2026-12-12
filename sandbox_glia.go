@@ -27,6 +27,11 @@ func sandboxGliaSource(commit string, modified bool) (string, error) {
 // binary itself where it already is one, and otherwise the same commit built
 // for the sandbox. The build is kept and reused until glia's commit changes.
 func buildSandboxGlia() (path, sha string, err error) {
+	// Local builds on other platforms may not have a fetchable commit.
+	if path = os.Getenv("GLIA_SANDBOX_BINARY"); path != "" {
+		sha, err = sha256File(path)
+		return path, sha, err
+	}
 	if runtime.GOOS == "linux" && runtime.GOARCH == "amd64" {
 		if path, err = os.Executable(); err != nil {
 			return "", "", err
