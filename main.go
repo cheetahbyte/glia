@@ -25,6 +25,8 @@ commands:
         Copy the current repository into a new sandbox. With a prompt, axon
         works on it there without you; without one, axon opens for you.
         -c continues this directory's latest axon session in the sandbox.
+  start --no-attach --json
+        Prepare a sandbox for glia rpc --broker and print its task id as JSON.
   start --worktree <name> [--check] [prompt]
         Start a named remote worktree from HEAD, without local uncommitted work.
         --check prints branch, reserved path, and running task id as JSON.
@@ -380,6 +382,7 @@ type launchOptions struct {
 	name, model, session string
 	worktree             string
 	check                bool
+	noAttach             bool
 	continueLast         bool
 	prompt               string
 	home                 bool // return to a local axon when the remote one ends
@@ -459,6 +462,8 @@ func checkWorktree(dir, name string) (worktreeCheck, error) {
 func start(args []string) error {
 	fs := flag.NewFlagSet("start", flag.ExitOnError)
 	var o launchOptions
+	fs.BoolVar(&o.noAttach, "no-attach", false, "prepare a sandbox for glia rpc --broker without opening axon")
+	asJSON := fs.Bool("json", false, "print the task id as JSON (requires --no-attach)")
 	fs.StringVar(&o.worktree, "worktree", "", "start a named remote worktree")
 	fs.BoolVar(&o.check, "check", false, "check a remote worktree without starting it")
 	fs.StringVar(&o.name, "name", "", "task id, also the branch name after glia/")
@@ -472,6 +477,12 @@ func start(args []string) error {
 			worktreeSet = true
 		}
 	})
+	if o.noAttach != *asJSON {
+		return errors.New("use --no-attach and --json together")
+	}
+	if o.noAttach && (fs.NArg() != 0 || worktreeSet || o.check) {
+		return errors.New("--no-attach cannot be used with a prompt, --worktree, or --check")
+	}
 	if worktreeSet && o.worktree == "" {
 		cwd, err := os.Getwd()
 		if err != nil {
@@ -728,15 +739,14 @@ func launch(o launchOptions) error {
 		buildCh <- buildResult{sha: sha, err: err}
 	}()
 
-	// A task that Crumble can take over needs glia's control broker in the
-	// sandbox. Without it the task still runs; only live control is missing.
+	// RPC starts require the broker. For Rescue alone it's best effort.
 	type gliaResult struct {
 		path, sha string
 		err       error
 	}
 	gliaCh := make(chan gliaResult, 1)
 	go func() {
-		if rescueEnv == nil {
+		if rescueEnv == nil && !o.noAttach {
 			gliaCh <- gliaResult{}
 			return
 		}
@@ -771,6 +781,10 @@ func launch(o launchOptions) error {
 	hRes := <-homeCh
 	gRes := <-gliaCh
 	if gRes.err != nil {
+		if o.noAttach {
+			cleanupCreated()
+			return fmt.Errorf("prepare sandbox broker: %w", gRes.err)
+		}
 		step("live control is unavailable for this task (%v)", gRes.err)
 		gRes = gliaResult{}
 	}
@@ -928,6 +942,9 @@ func launch(o launchOptions) error {
 				"cd "+quote(t.Repo)+" && { "+setupCommand+"\n} >"+remoteDir+"/setup.log 2>&1 || { echo GLIA_SETUP_FAILED >&2; tail -n 15 "+remoteDir+"/setup.log >&2; exit 1; }",
 			)
 		}
+		if o.noAttach {
+			setupLines = append(setupLines, remoteGlia+" version >/dev/null")
+		}
 		if err := up.sendAndExec(r, t.Sandbox, strings.Join(setupLines, "\n")); err != nil {
 			if setupCommand != "" && strings.Contains(err.Error(), "GLIA_SETUP_FAILED") {
 				return fmt.Errorf("setup failed, sandbox kept as task %s: %w", t.ID, err)
@@ -1020,6 +1037,9 @@ func launch(o launchOptions) error {
 				"cd "+quote(t.Repo)+" && { "+setupCommand+"\n} >"+remoteDir+"/setup.log 2>&1 || { echo GLIA_SETUP_FAILED >&2; tail -n 15 "+remoteDir+"/setup.log >&2; exit 1; }",
 			)
 		}
+		if o.noAttach {
+			taskLines = append(taskLines, remoteGlia+" version >/dev/null")
+		}
 		if err := taskUp.sendAndExec(r, t.Sandbox, strings.Join(taskLines, "\n")); err != nil {
 			if setupCommand != "" && strings.Contains(err.Error(), "GLIA_SETUP_FAILED") {
 				return fmt.Errorf("setup failed, sandbox kept as task %s: %w", t.ID, err)
@@ -1028,6 +1048,9 @@ func launch(o launchOptions) error {
 		}
 	}
 
+	if o.noAttach {
+		return json.NewEncoder(os.Stdout).Encode(map[string]string{"id": t.ID})
+	}
 	if prompt == "" {
 		if isTerminal(os.Stdin) && isTerminal(os.Stdout) {
 			return attachTask(t, c, o.home)
